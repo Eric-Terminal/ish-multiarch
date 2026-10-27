@@ -487,8 +487,11 @@ int32_t ish_apple_mount_remove(
         unlock(&apple_mount_lock);
         return _ENOENT;
     }
-    entry->state = entry->state == ISH_APPLE_MOUNT_STATE_ACTIVE ?
-            ISH_APPLE_MOUNT_STATE_DRAINING : entry->state;
+    // 普通卸载失败必须保留原挂载；宿主会把 EBUSY 当作配置变更未生效。
+    // 只有明确的强制移除才进入 draining，等待已有引用释放后继续收尾。
+    if ((flags & ISH_APPLE_MOUNT_REMOVE_FORCE) != 0 &&
+            entry->state == ISH_APPLE_MOUNT_STATE_ACTIVE)
+        entry->state = ISH_APPLE_MOUNT_STATE_DRAINING;
     int error = unmount_entry_locked(
             entry, (flags & ISH_APPLE_MOUNT_REMOVE_FORCE) != 0);
     if (error == 0 && entry->active_leases == 0)

@@ -137,11 +137,12 @@ try await RuntimeMounts().add(selected)
 时间戳修改都会返回 Linux `EROFS`，不是 Swift 侧的软约束。registry 使用动态
 链表，不设置挂载数量常量。
 
-作业在启动前应通过 `acquireLease(id:)` 持有 lease。普通 `remove` 会先把
-条目改为 draining、拒绝新 lease，并在宿主 lease 或 guest fd/cwd 引用仍活跃
-时返回 `EBUSY`；最后一个 lease 释放后会自动尝试卸载。`force: true` 可以忽略
-宿主 lease，但不会释放或伪造仍被 guest 内核引用的对象，调用方应先取消关联
-作业并在引用退出后重试。卸载只移除映射，不删除宿主目录或文件。
+作业在启动前应通过 `acquireLease(id:)` 持有 lease。普通 `remove` 在宿主
+lease 或 guest fd/cwd 引用仍活跃时返回 `EBUSY`，保留原状态并允许获取新
+lease；失败的移除不会在最后一个 lease 释放后自动卸载。`force: true` 才把
+条目改为 draining、拒绝新 lease，并可忽略宿主 lease，但不会释放或伪造仍被
+guest 内核引用的对象。draining 状态在最后一个 lease 释放后会自动尝试卸载，
+调用方仍应先取消关联作业并在引用退出后重试。卸载只移除映射，不删除宿主目录或文件。
 
 ## 结构化命令
 

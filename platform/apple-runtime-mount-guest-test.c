@@ -160,13 +160,40 @@ int main(void) {
             lease != NULL,
             "活跃作业取得 mount lease 与内核目录引用");
     CHECK(ish_apple_mount_remove(specs[0].mount_id, 0) == _EBUSY,
-            "普通移除进入 draining 并等待 lease");
+            "普通移除被 lease 阻止，不改变原挂载");
+    ish_apple_mount_lease *next_lease = NULL;
+    CHECK(ish_apple_mount_lease_acquire(
+                    specs[0].mount_id, &next_lease) == 0,
+            "普通移除失败后仍允许新作业取得 lease");
+    ish_apple_mount_lease_release(next_lease);
     if (lease != NULL)
         ish_apple_mount_lease_release(lease);
+    CHECK(ish_apple_mount_remove(specs[0].mount_id, 0) == _EBUSY,
+            "只有 guest 目录引用时普通移除也保留原挂载");
+    if (!IS_ERR(held_directory))
+        fd_close(held_directory);
+    next_lease = NULL;
+    CHECK(ish_apple_mount_lease_acquire(
+                    specs[0].mount_id, &next_lease) == 0,
+            "已有引用释放后失败的普通移除不会留下 draining 状态");
+    ish_apple_mount_lease_release(next_lease);
+    next_lease = NULL;
+    CHECK(ish_apple_mount_lease_acquire(
+                    specs[0].mount_id, &next_lease) == 0,
+            "最后一个 lease 释放不会替失败的普通移除自动卸载");
+    ish_apple_mount_lease_release(next_lease);
+    held_directory = generic_open(
+            "/mnt/etos/read-only", O_RDONLY_ | O_DIRECTORY_, 0);
+    CHECK(!IS_ERR(held_directory), "保留挂载仍可打开原宿主目录");
     CHECK(ish_apple_mount_remove(
                     specs[0].mount_id,
                     ISH_APPLE_MOUNT_REMOVE_FORCE) == _EBUSY,
             "强制移除不破坏 guest 已持有的 mount 引用");
+    next_lease = NULL;
+    CHECK(ish_apple_mount_lease_acquire(
+                    specs[0].mount_id, &next_lease) == _EBUSY &&
+            next_lease == NULL,
+            "强制移除仍进入 draining 并拒绝新 lease");
     if (!IS_ERR(held_directory))
         fd_close(held_directory);
     CHECK(ish_apple_mount_remove(

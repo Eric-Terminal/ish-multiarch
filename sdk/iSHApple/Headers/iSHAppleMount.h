@@ -54,9 +54,10 @@ ISH_APPLE_API int32_t ish_apple_mount_add(
         const struct ish_apple_mount_spec_v1 *ISH_APPLE_NONNULL spec);
 
 /*
- * 普通移除先拒绝新 lease，并在 lease 或内核引用仍活跃时返回 EBUSY。
- * FORCE 忽略宿主 lease，但不会破坏仍被 guest fd/cwd 引用的 mount；此时
- * 同样返回 EBUSY，调用方应取消相关作业后重试。
+ * 普通移除在 lease 或内核引用仍活跃时返回 EBUSY，保留原状态与新 lease
+ * 的获取能力，不会在已有 lease 释放后自动卸载。FORCE 进入 draining 并
+ * 忽略宿主 lease，但不会破坏仍被 guest fd/cwd 引用的 mount；此时同样
+ * 返回 EBUSY，调用方应取消相关作业后重试。
  */
 ISH_APPLE_API int32_t ish_apple_mount_remove(
         struct ish_apple_mount_id mount_id,
