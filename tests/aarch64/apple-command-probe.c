@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
@@ -28,8 +29,8 @@ static void completed(void *context, ish_apple_command_session *session,
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) {
-        fprintf(stderr, "用法：%s <隔离 fakefs 根目录> <shell 脚本>\n", argv[0]);
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "用法：%s <隔离 fakefs 根目录> <shell 脚本> [只读挂载目录]\n", argv[0]);
         return 2;
     }
     char root_data[PATH_MAX];
@@ -41,7 +42,24 @@ int main(int argc, char **argv) {
         return 2;
     char socket_prefix[PATH_MAX];
     snprintf(socket_prefix, sizeof(socket_prefix), "%s/sock", shared);
-    const struct ish_apple_runtime_spec_v1 runtime = {
+    int mount_fd = -1;
+    if (argc == 4) {
+        mount_fd = open(argv[3], O_RDONLY | O_DIRECTORY);
+        if (mount_fd < 0) {
+            perror("打开只读挂载目录");
+            rmdir(shared);
+            return 2;
+        }
+    }
+    const struct ish_apple_mount_spec_v1 mount = {
+        .version = ISH_APPLE_ABI_VERSION,
+        .structure_size = sizeof(mount),
+        .mount_id = {.low = 1},
+        .access = ISH_APPLE_MOUNT_ACCESS_READ_ONLY,
+        .host_directory_fd = mount_fd,
+        .guest_directory = "/mnt/fixture",
+    };
+    const struct ish_apple_runtime_spec_v2 runtime = {
         .version = ISH_APPLE_ABI_VERSION,
         .structure_size = sizeof(runtime),
         .root_data = root_data,
@@ -49,8 +67,12 @@ int main(int argc, char **argv) {
         .socket_prefix = socket_prefix,
         .hostname = "network-test",
         .boot_command = "exec /bin/sleep 3600",
+        .mounts = mount_fd >= 0 ? &mount : NULL,
+        .mount_count = mount_fd >= 0 ? 1 : 0,
     };
-    int status = ish_apple_runtime_start(&runtime);
+    int status = ish_apple_runtime_start_v2(&runtime);
+    if (mount_fd >= 0)
+        close(mount_fd);
     if (status < 0) {
         fprintf(stderr, "启动失败：%d\n", status);
         rmdir(shared);
@@ -84,9 +106,10 @@ int main(int argc, char **argv) {
     int diagnostic_status = ish_apple_diagnostics_drain(
             ISH_APPLE_DIAGNOSTIC_SCOPE_COMMAND, 1, events, 64, &count);
     for (uint32_t i = 0; i < count; i++)
-        fprintf(stderr, "诊断：process=%s syscall=%s(%" PRIu64 ") errno=%d\n",
+        fprintf(stderr, "诊断：process=%s syscall=%s(%" PRIu64 ") errno=%d opcode=%#x pc=%#" PRIx64 "\n",
                 events[i].process_name, events[i].syscall_name,
-                events[i].syscall_number, events[i].linux_error);
+                events[i].syscall_number, events[i].linux_error,
+                events[i].opcode, events[i].guest_pc);
     fprintf(stderr, "命令结果：status=%d reason=%d exit=%d elapsed=%" PRIu64
             "ms diagnostics=%u\n", status, result.reason, result.exit_code,
             result.elapsed_milliseconds, count);
