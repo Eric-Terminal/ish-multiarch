@@ -16,6 +16,9 @@
 #define FUTEX_WAIT_ 0
 #define FUTEX_WAKE_ 1
 #define FUTEX_REQUEUE_ 3
+#define FUTEX_WAIT_BITSET_ 9
+#define FUTEX_WAKE_BITSET_ 10
+#define FUTEX_CLOCK_REALTIME_ UINT32_C(256)
 #define FUTEX_PRIVATE_FLAG_ UINT32_C(128)
 #define FUTEX_CMD_MASK_ (~FUTEX_PRIVATE_FLAG_)
 
@@ -68,6 +71,7 @@ struct futex_wait_group {
 struct futex_wait {
     struct futex_wait_group *group;
     size_t index;
+    dword_t bitset;
     // REQUEUE 会在持有 futex_lock 时转移这份等待者引用。
     struct futex *futex;
     struct list queue;
@@ -359,10 +363,24 @@ static int snapshot_i386_futex_keys_locked(
     return 0;
 }
 
+static bool futex_deadline_slice(clockid_t clock, struct timer_time deadline,
+        struct timespec *slice) {
+    struct timer_time now = timer_time_from_timespec(timespec_now(clock));
+    if (!timer_time_deadline_slice(deadline, now, slice))
+        return false;
+    // wait_for 只接收相对超时；REALTIME 需定期重看宿主时钟跳变。
+    if (clock == CLOCK_REALTIME &&
+            (slice->tv_sec > 1 || (slice->tv_sec == 1 && slice->tv_nsec != 0))) {
+        slice->tv_sec = 1;
+        slice->tv_nsec = 0;
+    }
+    return true;
+}
+
 // 调用和返回时均持有 futex_lock；wait_for 会在睡眠期间暂时释放它。
 static int futex_wait_locked(const struct futex_key *key,
-        dword_t expected, dword_t observed,
-        struct timespec *timeout,
+        dword_t expected, dword_t observed, dword_t bitset,
+        struct timespec *timeout, clockid_t clock,
         const struct timer_time *deadline) {
     if (observed != expected)
         return _EAGAIN;
@@ -377,6 +395,7 @@ static int futex_wait_locked(const struct futex_key *key,
     struct futex_wait wait = {
         .group = &group,
         .futex = futex,
+        .bitset = bitset,
     };
     cond_init(&group.cond);
     list_add_tail(&futex->queue, &wait.queue);
@@ -385,10 +404,7 @@ static int futex_wait_locked(const struct futex_key *key,
     } else {
         do {
             struct timespec slice;
-            struct timer_time now = timer_time_from_timespec(
-                    timespec_now(CLOCK_MONOTONIC));
-            if (!timer_time_deadline_slice(
-                    *deadline, now, &slice)) {
+            if (!futex_deadline_slice(clock, *deadline, &slice)) {
                 err = _ETIMEDOUT;
                 break;
             }
@@ -405,13 +421,15 @@ static int futex_wait_locked(const struct futex_key *key,
 }
 
 static dword_t wake_waiters_locked(
-        struct futex *futex, dword_t wake_max) {
+        struct futex *futex, dword_t wake_max, dword_t bitset) {
     struct futex_wait *wait, *temporary;
     dword_t woken = 0;
     list_for_each_entry_safe(
             &futex->queue, wait, temporary, queue) {
         if (woken == wake_max)
             break;
+        if ((wait->bitset & bitset) == 0)
+            continue;
         wait->group->woken_index = wait->index;
         notify(&wait->group->cond);
         list_remove(&wait->queue);
@@ -421,11 +439,11 @@ static dword_t wake_waiters_locked(
 }
 
 static int wake_futex_locked(
-        const struct futex_key *key, dword_t wake_max) {
+        const struct futex_key *key, dword_t wake_max, dword_t bitset) {
     struct futex *futex = futex_find_unlocked(key);
     if (futex == NULL)
         return 0;
-    dword_t woken = wake_waiters_locked(futex, wake_max);
+    dword_t woken = wake_waiters_locked(futex, wake_max, bitset);
     futex_put_unlocked(futex);
     assert((qword_t) woken <= (qword_t) INT_MAX);
     return (int) woken;
@@ -470,7 +488,7 @@ static int requeue_futex_locked(const struct futex_key *source_key,
         assert(target != source);
     }
 
-    dword_t woken = wake_waiters_locked(source, wake_max);
+    dword_t woken = wake_waiters_locked(source, wake_max, UINT32_MAX);
     dword_t requeued = 0;
     if (same_key) {
         // 同键 REQUEUE 只报告仍在队列中的匹配数量，不转移节点或引用。
@@ -511,24 +529,6 @@ struct futex_waitv_timeout {
     struct timer_time deadline;
 };
 
-static bool futex_waitv_timeout_slice(
-        const struct futex_waitv_timeout *timeout,
-        struct timespec *slice) {
-    struct timer_time now = timer_time_from_timespec(
-            timespec_now(timeout->clock));
-    if (!timer_time_deadline_slice(timeout->deadline, now, slice))
-        return false;
-
-    // wait_for 只接收相对超时；REALTIME 需定期重看宿主时钟跳变。
-    if (timeout->clock == CLOCK_REALTIME &&
-            (slice->tv_sec > 1 ||
-            (slice->tv_sec == 1 && slice->tv_nsec != 0))) {
-        slice->tv_sec = 1;
-        slice->tv_nsec = 0;
-    }
-    return true;
-}
-
 // 调用和返回时均持有 futex_lock；所有对象准备成功后才统一入队。
 static int futex_waitv_locked(struct futex_waitv_entry *entries,
         size_t count, const struct futex_waitv_timeout *timeout) {
@@ -557,6 +557,7 @@ static int futex_waitv_locked(struct futex_waitv_entry *entries,
     for (size_t index = 0; index < count; index++) {
         entries[index].wait.group = &group;
         entries[index].wait.index = index;
+        entries[index].wait.bitset = UINT32_MAX;
         list_add_tail(&entries[index].wait.futex->queue,
                 &entries[index].wait.queue);
     }
@@ -573,7 +574,7 @@ static int futex_waitv_locked(struct futex_waitv_entry *entries,
         struct timespec slice;
         struct timespec *slice_pointer = NULL;
         if (timeout->enabled) {
-            if (!futex_waitv_timeout_slice(timeout, &slice)) {
+            if (!futex_deadline_slice(timeout->clock, timeout->deadline, &slice)) {
                 result = _ETIMEDOUT;
                 break;
             }
@@ -813,7 +814,7 @@ static int wait_i386_futex(struct mem *memory, addr_t address,
                         memory, address, &snapshot);
     }
     int result = load_result == 0 ? futex_wait_locked(
-            &key, expected, observed, timeout, NULL) : load_result;
+            &key, expected, observed, UINT32_MAX, timeout, CLOCK_MONOTONIC, NULL) : load_result;
     unlock(&futex_lock);
     STRACE("%d end futex(FUTEX_WAIT)", current->pid);
     return result;
@@ -826,13 +827,13 @@ static int wake_i386_futex(struct mem *memory, addr_t address,
     int result;
     if (private_mapping) {
         key = i386_virtual_futex_key(memory, address);
-        result = wake_futex_locked(&key, wake_max);
+        result = wake_futex_locked(&key, wake_max, UINT32_MAX);
     } else {
         const addr_t addresses[] = {address};
         int snapshot_result = snapshot_i386_futex_keys_locked(
                 memory, addresses, 1, &key, NULL);
         result = snapshot_result == 0 ?
-                wake_futex_locked(&key, wake_max) : snapshot_result;
+                wake_futex_locked(&key, wake_max, UINT32_MAX) : snapshot_result;
     }
     unlock(&futex_lock);
     return result;
@@ -867,7 +868,7 @@ static int requeue_i386_futex(struct mem *memory,
 
 static int wait_aarch64_futex(
         struct aarch64_linux_process *process, qword_t address,
-        bool private_mapping, dword_t expected,
+        bool private_mapping, dword_t expected, dword_t bitset, clockid_t clock,
         const struct timer_time *deadline,
         struct guest_linux_user_fault *fault) {
     const qword_t addresses[] = {address};
@@ -902,7 +903,7 @@ static int wait_aarch64_futex(
             continue;
         }
         int result = load_result == 0 ? futex_wait_locked(
-                &key, expected, observed, NULL, deadline) : load_result;
+                &key, expected, observed, bitset, NULL, clock, deadline) : load_result;
         unlock(&futex_lock);
         STRACE("%d end futex(FUTEX_WAIT)", current->pid);
         return result;
@@ -911,7 +912,7 @@ static int wait_aarch64_futex(
 
 static int wake_aarch64_futex(
         struct aarch64_linux_process *process, qword_t address,
-        bool private_mapping, dword_t wake_max,
+        bool private_mapping, dword_t wake_max, dword_t bitset,
         struct guest_linux_user_fault *fault) {
     if (private_mapping && !aarch64_futex_address_is_in_range(
             process, address, fault))
@@ -920,7 +921,7 @@ static int wake_aarch64_futex(
         struct futex_key key = aarch64_virtual_futex_key(
                 aarch64_linux_process_memory_identity(process), address);
         lock(&futex_lock);
-        int result = wake_futex_locked(&key, wake_max);
+        int result = wake_futex_locked(&key, wake_max, bitset);
         unlock(&futex_lock);
         return result;
     }
@@ -944,7 +945,7 @@ static int wake_aarch64_futex(
             continue;
         }
         int result = snapshot_result == 0 ?
-                wake_futex_locked(&key, wake_max) : snapshot_result;
+                wake_futex_locked(&key, wake_max, bitset) : snapshot_result;
         unlock(&futex_lock);
         return result;
     }
@@ -1022,7 +1023,7 @@ int futex_wake_aarch64(struct aarch64_linux_process *process,
     struct guest_linux_user_fault fault;
     // clear-child-tid 使用共享语义；私有页会自然退回虚拟键。
     return wake_aarch64_futex(
-            process, uaddr, false, wake_max, &fault);
+            process, uaddr, false, wake_max, UINT32_MAX, &fault);
 }
 
 dword_t sys_futex(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_or_val2, addr_t uaddr2, dword_t val3) {
@@ -1078,12 +1079,19 @@ dword_t sys_futex_aarch64(qword_t uaddr, dword_t op, dword_t val,
         struct guest_linux_user_fault *fault) {
     struct aarch64_linux_process *process = current->aarch64_process;
     assert(process != NULL);
-    dword_t command = op & FUTEX_CMD_MASK_;
+    dword_t command = op & FUTEX_CMD_MASK_ & ~FUTEX_CLOCK_REALTIME_;
     bool private_mapping = (op & FUTEX_PRIVATE_FLAG_) != 0;
-    use(val3);
-    if (command != FUTEX_WAIT_ && command != FUTEX_WAKE_ &&
-            command != FUTEX_REQUEUE_)
+    bool realtime = (op & FUTEX_CLOCK_REALTIME_) != 0;
+    if (realtime && command != FUTEX_WAIT_BITSET_)
         return _ENOSYS;
+    if (command != FUTEX_WAIT_ && command != FUTEX_WAKE_ &&
+            command != FUTEX_REQUEUE_ && command != FUTEX_WAIT_BITSET_ &&
+            command != FUTEX_WAKE_BITSET_)
+        return _ENOSYS;
+    dword_t bitset = command == FUTEX_WAIT_BITSET_ || command == FUTEX_WAKE_BITSET_ ?
+            val3 : UINT32_MAX;
+    if (bitset == 0)
+        return _EINVAL;
     if ((uaddr & (sizeof(dword_t) - 1)) != 0)
         return _EINVAL;
     if (command == FUTEX_REQUEUE_ &&
@@ -1091,7 +1099,8 @@ dword_t sys_futex_aarch64(qword_t uaddr, dword_t op, dword_t val,
         return _EINVAL;
     struct timer_time deadline;
     const struct timer_time *deadline_pointer = NULL;
-    if (command == FUTEX_WAIT_ && timeout_or_val2 != 0) {
+    clockid_t clock = realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+    if ((command == FUTEX_WAIT_ || command == FUTEX_WAIT_BITSET_) && timeout_or_val2 != 0) {
         struct aarch64_linux_timespec wire;
         if (!aarch64_linux_process_read_memory(process,
                 timeout_or_val2, &wire, sizeof(wire), fault))
@@ -1099,19 +1108,20 @@ dword_t sys_futex_aarch64(qword_t uaddr, dword_t op, dword_t val,
         if (wire.sec < 0 ||
                 wire.nsec < 0 || wire.nsec >= 1000000000)
             return _EINVAL;
-        deadline = timer_time_add(
-                timer_time_from_timespec(
-                        timespec_now(CLOCK_MONOTONIC)),
-                (struct timer_time) {wire.sec, wire.nsec});
+        deadline = (struct timer_time) {wire.sec, wire.nsec};
+        if (command == FUTEX_WAIT_)
+            deadline = timer_time_add(timer_time_from_timespec(timespec_now(clock)), deadline);
         deadline_pointer = &deadline;
     }
     switch (command) {
         case FUTEX_WAIT_:
+        case FUTEX_WAIT_BITSET_:
             return wait_aarch64_futex(process, uaddr,
-                    private_mapping, val, deadline_pointer, fault);
+                    private_mapping, val, bitset, clock, deadline_pointer, fault);
         case FUTEX_WAKE_:
+        case FUTEX_WAKE_BITSET_:
             return wake_aarch64_futex(process, uaddr,
-                    private_mapping, val, fault);
+                    private_mapping, val, bitset, fault);
         case FUTEX_REQUEUE_:
             return requeue_aarch64_futex(process, uaddr, uaddr2,
                     private_mapping, val,
@@ -1413,7 +1423,7 @@ static bool cleanup_robust_futex_aarch64(
                 struct futex_key key =
                         aarch64_shared_futex_key_from_snapshot(
                                 process, address, &wake_snapshot);
-                (void) wake_futex_locked(&key, 1);
+                (void) wake_futex_locked(&key, 1, UINT32_MAX);
             } else if (aarch64_futex_fault_needs_prefault_retry(
                     &fault)) {
                 unlock(&futex_lock);
@@ -1456,7 +1466,7 @@ static bool cleanup_robust_futex_aarch64(
             struct futex_key key =
                     aarch64_shared_futex_key_from_snapshot(
                             process, address, &snapshot);
-            (void) wake_futex_locked(&key, 1);
+            (void) wake_futex_locked(&key, 1, UINT32_MAX);
         }
         unlock(&futex_lock);
         return true;
@@ -1566,7 +1576,7 @@ static bool cleanup_robust_futex_i386(struct task *task,
                     addresses, 1, true, &wake_snapshot, NULL) == 0) {
                 struct futex_key key = i386_shared_futex_key_from_snapshot(
                         task->mem, address, &wake_snapshot);
-                (void) wake_futex_locked(&key, 1);
+                (void) wake_futex_locked(&key, 1, UINT32_MAX);
             }
             break;
         }
@@ -1594,7 +1604,7 @@ static bool cleanup_robust_futex_i386(struct task *task,
             struct futex_key key;
             if (snapshot_i386_futex_keys_locked(
                     task->mem, addresses, 1, &key, NULL) == 0)
-                (void) wake_futex_locked(&key, 1);
+                (void) wake_futex_locked(&key, 1, UINT32_MAX);
         }
         break;
     }

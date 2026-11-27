@@ -62,6 +62,9 @@
 #define FUTEX_WAIT_ 0
 #define FUTEX_WAKE_ 1
 #define FUTEX_REQUEUE_ 3
+#define FUTEX_WAIT_BITSET_ 9
+#define FUTEX_WAKE_BITSET_ 10
+#define FUTEX_CLOCK_REALTIME_ UINT32_C(256)
 #define FUTEX_PRIVATE_FLAG_ UINT32_C(128)
 
 #define TEST_CHECK(condition, message) do { \
@@ -98,6 +101,7 @@ struct waiter {
     dword_t operation;
     dword_t value;
     qword_t timeout;
+    dword_t bitset;
     atomic_uint stage;
     dword_t result;
 };
@@ -720,7 +724,7 @@ static void *waiter_main(void *opaque) {
     struct guest_linux_user_fault fault = {0};
     waiter->result = sys_futex_aarch64(waiter->address,
             waiter->operation, waiter->value, waiter->timeout,
-            0, 0, &fault);
+            0, waiter->bitset, &fault);
     atomic_store_explicit(&waiter->stage, 2, memory_order_release);
     current = NULL;
     return NULL;
@@ -877,6 +881,29 @@ static bool test_edges_and_thread_private(void) {
             FUTEX_WAKE_ | FUTEX_PRIVATE_FLAG_, 1, 0, 0,
             &fault) == 1, "共享 mm identity 可唤醒私有 futex");
     TEST_CHECK(join_waiter(&waiter, 0), "回收私有 futex 等待者");
+
+    dword_t masked_wait = FUTEX_WAIT_BITSET_ | FUTEX_PRIVATE_FLAG_;
+    dword_t masked_wake = FUTEX_WAKE_BITSET_ | FUTEX_PRIVATE_FLAG_;
+    current = fixture.parent;
+    TEST_CHECK(sys_futex_aarch64(word, masked_wait, 7, 0, 0, 0, &fault) == (dword_t) _EINVAL &&
+            sys_futex_aarch64(word, masked_wake, 1, 0, 0, 0, &fault) == (dword_t) _EINVAL,
+            "位集等待和唤醒都拒绝空掩码");
+    TEST_CHECK(write_timespec(fixture.parent, SHORT_TIMEOUT, 0, 0) &&
+            sys_futex_aarch64(word, masked_wait, 7, SHORT_TIMEOUT, 0, 1, &fault) ==
+                    (dword_t) _ETIMEDOUT &&
+            sys_futex_aarch64(word, masked_wait | FUTEX_CLOCK_REALTIME_,
+                    7, SHORT_TIMEOUT, 0, 1, &fault) == (dword_t) _ETIMEDOUT,
+            "两种时钟的绝对截止时间到期均返回超时");
+    struct waiter masked = {
+        .task = thread, .address = word, .value = 7, .bitset = 2,
+        .operation = masked_wait | FUTEX_CLOCK_REALTIME_,
+    };
+    TEST_CHECK(pthread_create(&masked.thread, NULL, waiter_main, &masked) == 0 &&
+            wait_until_queued(fixture.parent, word, FUTEX_PRIVATE_FLAG_, 1),
+            "无截止时间的位集等待成功入队");
+    TEST_CHECK(sys_futex_aarch64(word, masked_wake, 1, 0, 0, 1, &fault) == 0 &&
+            sys_futex_aarch64(word, masked_wake, 1, 0, 0, 3, &fault) == 1 &&
+            join_waiter(&masked, 0), "只有掩码相交的等待线程被唤醒");
 
     struct waiter interrupted_waiter;
     TEST_CHECK(start_waiter(&interrupted_waiter, thread, word,
