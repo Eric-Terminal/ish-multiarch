@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "guest/aarch64/decode.h"
 #include "guest/aarch64/execute.h"
@@ -170,7 +171,27 @@ static void test_execute(void) {
     assert(cpu.nzcv == UINT32_C(0xb0000000));
 }
 
+static void test_virtual_counter(void) {
+    struct cpu_state cpu = {0};
+    struct timespec start, end;
+    assert(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    execute_instruction(&cpu, UINT32_C(0xd53be003));
+    execute_instruction(&cpu, UINT32_C(0xd53be042));
+    execute_instruction(&cpu, UINT32_C(0xd53be041));
+    assert(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+    qword_t hz = cpu.x[3];
+    assert(hz == UINT64_C(1000000000));
+    assert(cpu.x[2] >= (qword_t) start.tv_sec * hz + start.tv_nsec);
+    assert(cpu.x[1] >= cpu.x[2]);
+    assert(cpu.x[1] <= (qword_t) end.tv_sec * hz + end.tv_nsec);
+    assert(cpu.pc == 12);
+    struct aarch64_decoded instruction;
+    assert(!aarch64_decode(UINT32_C(0xd51be003), &instruction));
+    assert(!aarch64_decode(UINT32_C(0xd51be042), &instruction));
+}
+
 int main(void) {
+    test_virtual_counter();
     test_decode();
     test_execute();
     return 0;

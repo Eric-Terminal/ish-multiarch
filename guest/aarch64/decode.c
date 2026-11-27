@@ -168,6 +168,16 @@ bool aarch64_decode(dword_t word, struct aarch64_decoded *decoded) {
     }
 
     dword_t system_register = word & UINT32_C(0xffffffe0);
+    if (system_register == UINT32_C(0xd53be000) ||
+            system_register == UINT32_C(0xd53be040)) {
+        *decoded = (struct aarch64_decoded) {
+            .opcode = system_register == UINT32_C(0xd53be000) ?
+                    AARCH64_OP_MRS_CNTFRQ_EL0 : AARCH64_OP_MRS_CNTVCT_EL0,
+            .width = 64,
+            .operands.system_register.rt = word & 31,
+        };
+        return true;
+    }
     if (system_register == UINT32_C(0xd53b0020)) {
         *decoded = (struct aarch64_decoded) {
             .opcode = AARCH64_OP_MRS_CTR_EL0,

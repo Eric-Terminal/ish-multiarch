@@ -1,5 +1,6 @@
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 
 #include "guest/aarch64/execute.h"
 #include "guest/aarch64/condition.h"
@@ -2619,6 +2620,20 @@ struct aarch64_execute_result aarch64_execute(struct cpu_state *cpu,
                     64, false, AARCH64_CTR_EL0_VALUE);
             cpu->pc += 4;
             break;
+        case AARCH64_OP_MRS_CNTFRQ_EL0:
+            write_register(cpu, instruction->operands.system_register.rt,
+                    64, false, AARCH64_CNTFRQ_EL0_VALUE);
+            cpu->pc += 4;
+            break;
+        case AARCH64_OP_MRS_CNTVCT_EL0: {
+            struct timespec now;
+            int status = clock_gettime(CLOCK_MONOTONIC, &now);
+            assert(status == 0);
+            qword_t ticks = (qword_t) now.tv_sec * AARCH64_CNTFRQ_EL0_VALUE + now.tv_nsec;
+            write_register(cpu, instruction->operands.system_register.rt, 64, false, ticks);
+            cpu->pc += 4;
+            break;
+        }
         case AARCH64_OP_MRS_DCZID_EL0:
             // 尚未实现 DC ZVA，因此通过 DZP 明确要求 guest 使用普通清零路径。
             write_register(cpu, instruction->operands.system_register.rt,
