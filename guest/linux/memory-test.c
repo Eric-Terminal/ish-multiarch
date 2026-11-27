@@ -312,6 +312,16 @@ static void test_mmap_validation(void) {
     assert((sqword_t) stack >= 0);
     lookup_page(&table, (guest_addr_t) stack,
             GUEST_MEMORY_READ | GUEST_MEMORY_WRITE);
+    // V8 的 GCInfoTable 先以 PROT_NONE 预留 512 KiB，再按需开放页面。
+    qword_t reservation = guest_linux_mmap(&memory, 0, 512 * 1024, 0,
+            private_anonymous | GUEST_LINUX_MAP_NORESERVE, UINT64_MAX, 0);
+    assert((sqword_t) reservation >= 0);
+    lookup_page(&table, (guest_addr_t) reservation, 0);
+    assert(guest_linux_mprotect(&memory, reservation, GUEST_MEMORY_PAGE_SIZE,
+            GUEST_LINUX_PROT_READ | GUEST_LINUX_PROT_WRITE) == 0);
+    lookup_page(&table, (guest_addr_t) reservation, GUEST_MEMORY_READ | GUEST_MEMORY_WRITE);
+    lookup_page(&table, (guest_addr_t) reservation + GUEST_MEMORY_PAGE_SIZE, 0);
+    assert(guest_linux_munmap(&memory, reservation, 512 * 1024) == 0);
     assert(guest_linux_mmap(&memory, 0, GUEST_MEMORY_PAGE_SIZE, 0,
             private_anonymous, UINT64_MAX, 1) ==
             encoded_error(GUEST_LINUX_EINVAL));

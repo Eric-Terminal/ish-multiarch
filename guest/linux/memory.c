@@ -587,9 +587,10 @@ static qword_t guest_linux_mmap_unlocked(struct guest_linux_mm *memory,
     if (!decode_permissions(protection, &permissions))
         return linux_error(GUEST_LINUX_EINVAL);
 
+    // iSH 没有 guest swap 预留记账。NORESERVE 不改变页权限或地址空间限额。
     qword_t allowed = GUEST_LINUX_MAP_SHARED | GUEST_LINUX_MAP_PRIVATE |
             GUEST_LINUX_MAP_FIXED | GUEST_LINUX_MAP_ANONYMOUS |
-            GUEST_LINUX_MAP_STACK | GUEST_LINUX_MAP_FIXED_NOREPLACE;
+            GUEST_LINUX_MAP_NORESERVE | GUEST_LINUX_MAP_STACK | GUEST_LINUX_MAP_FIXED_NOREPLACE;
     qword_t mapping_type = flags & GUEST_LINUX_MAP_TYPE;
     bool shared = mapping_type == GUEST_LINUX_MAP_SHARED;
     if ((flags & ~allowed) != 0 ||
