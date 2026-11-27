@@ -2,6 +2,7 @@
 #define GUEST_LINUX_MMAN_H
 
 // 这些值属于 Linux guest UAPI，不能替换为宿主 sys/mman.h 常量。
+#define GUEST_LINUX_PROT_NONE UINT64_C(0)
 #define GUEST_LINUX_PROT_READ UINT64_C(0x1)
 #define GUEST_LINUX_PROT_WRITE UINT64_C(0x2)
 #define GUEST_LINUX_PROT_EXEC UINT64_C(0x4)

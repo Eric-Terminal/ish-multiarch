@@ -6,6 +6,9 @@
 #include "guest/linux/memory.h"
 #include "guest/linux/mman.h"
 
+// 更大的私有匿名映射按需分配，共享匿名映射仍需在 fork 前建立 backing。
+#define ANONYMOUS_EAGER_LIMIT (UINT64_C(128) * 1024 * 1024)
+
 static qword_t linux_error(unsigned error) {
     return (qword_t) -(sqword_t) error;
 }
@@ -50,57 +53,45 @@ static bool page_is_mapped(struct guest_linux_mm *memory,
     return result == GUEST_PAGE_TABLE_OK;
 }
 
-static bool page_is_occupied(struct guest_linux_mm *memory,
-        qword_t page) {
-    return guest_linux_vma_find(
-            &memory->vmas, (guest_addr_t) page) != NULL ||
-            page_is_mapped(memory, page);
+static const struct guest_linux_vma *vma_at_or_after(
+        const struct guest_linux_vma_set *set, guest_addr_t address);
+
+// 加载器映射的栈和 ELF 段可能只存在于页表。两者都要避开。
+static guest_addr_t skip_mmap_conflict(struct guest_linux_mm *memory,
+        guest_addr_t first, guest_addr_t end) {
+    const struct guest_linux_vma *mapping = vma_at_or_after(&memory->vmas, first);
+    if (mapping != NULL && mapping->first < end)
+        return mapping->last;
+    guest_addr_t page = guest_page_table_next_mapped(memory->page_table, first, end);
+    return page == end ? first : page + GUEST_MEMORY_PAGE_SIZE;
 }
 
 static bool range_is_hole(struct guest_linux_mm *memory,
         qword_t first, qword_t count) {
     if (!valid_range(memory, first, count))
         return false;
-    for (qword_t i = 0; i < count; i++) {
-        if (page_is_occupied(memory,
-                first + (i << GUEST_MEMORY_PAGE_BITS)))
-            return false;
-    }
-    return true;
+    return skip_mmap_conflict(memory, first,
+            first + (count << GUEST_MEMORY_PAGE_BITS)) == first;
 }
 
 static bool range_is_in_mmap_arena(const struct guest_linux_mm *memory,
         qword_t first, qword_t count) {
     if (first < memory->mmap_base || first >= memory->mmap_limit)
         return false;
-    qword_t offset_pages = (first - memory->mmap_base) >>
-            GUEST_MEMORY_PAGE_BITS;
-    qword_t arena_pages = (memory->mmap_limit - memory->mmap_base) >>
-            GUEST_MEMORY_PAGE_BITS;
-    return count <= arena_pages - offset_pages;
+    return count <= (memory->mmap_limit - first) >> GUEST_MEMORY_PAGE_BITS;
 }
 
 static bool find_mmap_hole(struct guest_linux_mm *memory,
         qword_t count, qword_t *first) {
-    qword_t arena_pages = (memory->mmap_limit - memory->mmap_base) >>
-            GUEST_MEMORY_PAGE_BITS;
-    qword_t offset = 0;
-    while (offset <= arena_pages && count <= arena_pages - offset) {
-        bool retry = false;
-        for (qword_t i = 0; i < count; i++) {
-            qword_t page = memory->mmap_base +
-                    ((offset + i) << GUEST_MEMORY_PAGE_BITS);
-            if (page_is_occupied(memory, page)) {
-                offset += i + 1;
-                retry = true;
-                break;
-            }
-        }
-        if (!retry) {
-            *first = memory->mmap_base +
-                    (offset << GUEST_MEMORY_PAGE_BITS);
+    qword_t cursor = memory->mmap_base;
+    while (count <= (memory->mmap_limit - cursor) >> GUEST_MEMORY_PAGE_BITS) {
+        qword_t end = cursor + (count << GUEST_MEMORY_PAGE_BITS);
+        qword_t next = skip_mmap_conflict(memory, cursor, end);
+        if (next == cursor) {
+            *first = cursor;
             return true;
         }
+        cursor = next;
     }
     return false;
 }
@@ -119,11 +110,6 @@ static bool select_mmap_range(struct guest_linux_mm *memory,
     if (!page_count(length, &count)) {
         *error = length == 0 ? linux_error(GUEST_LINUX_EINVAL) :
                 linux_error(GUEST_LINUX_ENOMEM);
-        return false;
-    }
-    if (count > (GUEST_LINUX_MMAP_ARENA_SIZE >>
-            GUEST_MEMORY_PAGE_BITS)) {
-        *error = linux_error(GUEST_LINUX_ENOMEM);
         return false;
     }
 
@@ -193,14 +179,8 @@ static bool page_end(const struct guest_linux_mm *memory,
 
 static bool vma_range_intersects(const struct guest_linux_vma_set *set,
         guest_addr_t first, guest_addr_t last) {
-    for (size_t index = 0; index < set->count; index++) {
-        const struct guest_linux_vma *mapping = &set->entries[index];
-        if (mapping->first >= last)
-            break;
-        if (mapping->last > first)
-            return true;
-    }
-    return false;
+    const struct guest_linux_vma *mapping = vma_at_or_after(set, first);
+    return mapping != NULL && mapping->first < last;
 }
 
 static bool vma_protection_changes(const struct guest_linux_vma_set *set,
@@ -224,16 +204,19 @@ enum mprotect_range_status {
 static enum mprotect_range_status check_mprotect_range(
         struct guest_linux_mm *memory, guest_addr_t first,
         qword_t count, qword_t protection) {
-    for (qword_t index = 0; index < count; index++) {
-        guest_addr_t page = first +
-                (index << GUEST_MEMORY_PAGE_BITS);
+    guest_addr_t end = first + (count << GUEST_MEMORY_PAGE_BITS);
+    guest_addr_t page = first;
+    while (page < end) {
         const struct guest_linux_vma *mapping = guest_linux_vma_find(
                 &memory->vmas, page);
         if (mapping != NULL) {
             if ((protection & ~mapping->maximum_protection) != 0)
                 return MPROTECT_RANGE_DENIED;
+            page = mapping->last;
         } else if (!page_is_mapped(memory, page)) {
             return MPROTECT_RANGE_HOLE;
+        } else {
+            page += GUEST_MEMORY_PAGE_SIZE;
         }
     }
     return MPROTECT_RANGE_OK;
@@ -272,7 +255,8 @@ static enum guest_memory_page_in_result guest_linux_page_in(
     const struct guest_linux_vma *mapping = guest_linux_vma_find(
             &memory->vmas, page_base);
     unsigned permissions;
-    if (mapping == NULL || !file_vma_source(mapping->source)) {
+    if (mapping == NULL || (!file_vma_source(mapping->source) &&
+            mapping->source != GUEST_LINUX_VMA_SOURCE_ANONYMOUS_DEMAND_ZERO)) {
         guest_page_table_write_unlock(table, locked);
         return GUEST_MEMORY_PAGE_IN_FAILED;
     }
@@ -280,6 +264,18 @@ static enum guest_memory_page_in_result guest_linux_page_in(
         fault->kind = GUEST_MEMORY_FAULT_PERMISSION;
         guest_page_table_write_unlock(table, locked);
         return GUEST_MEMORY_PAGE_IN_FAILED;
+    }
+    if (mapping->source == GUEST_LINUX_VMA_SOURCE_ANONYMOUS_DEMAND_ZERO) {
+        byte_t *page;
+        enum guest_page_table_result result =
+                guest_page_table_map(table, page_base, permissions, &page);
+        guest_page_table_write_unlock(table, locked);
+        if (result == GUEST_PAGE_TABLE_OUT_OF_MEMORY) {
+            fault->kind = GUEST_MEMORY_FAULT_OUT_OF_MEMORY;
+            return GUEST_MEMORY_PAGE_IN_FAILED;
+        }
+        assert(result == GUEST_PAGE_TABLE_OK || result == GUEST_PAGE_TABLE_ALREADY_MAPPED);
+        return GUEST_MEMORY_PAGE_IN_RETRY;
     }
     // resize 只把跨地址空间 backing 标成不可访问；在当前 fault 事务中
     // 撤销旧 PTE，随后按 provider 的新 EOF 重新换页或返回 SIGBUS。
@@ -367,15 +363,13 @@ void guest_linux_mm_init(struct guest_linux_mm *memory,
     qword_t limit = UINT64_C(1) << page_table->address_space.address_bits;
     qword_t mmap_base = ((qword_t) brk_limit + GUEST_MEMORY_PAGE_MASK) &
             ~GUEST_MEMORY_PAGE_MASK;
-    qword_t mmap_limit = GUEST_LINUX_MMAP_ARENA_SIZE > limit - mmap_base ?
-            limit : mmap_base + GUEST_LINUX_MMAP_ARENA_SIZE;
     *memory = (struct guest_linux_mm) {
         .page_table = page_table,
         .start_brk = start_brk,
         .brk = start_brk,
         .brk_limit = brk_limit,
         .mmap_base = mmap_base,
-        .mmap_limit = mmap_limit,
+        .mmap_limit = limit,
         .vma_sequence = 1,
     };
     guest_linux_vma_set_init(&memory->vmas);
@@ -528,6 +522,9 @@ static guest_addr_t guest_linux_brk_unlocked(struct guest_linux_mm *memory,
 
     struct guest_linux_vma_set candidate;
     if (new_end > old_end) {
+        // 固定映射即使尚无驻留页，也占用了堆想要扩展到的地址。
+        if (vma_range_intersects(&memory->vmas, old_end, new_end))
+            return memory->brk;
         struct guest_linux_vma mapping = {
             .first = (guest_addr_t) old_end,
             .last = (guest_addr_t) new_end,
@@ -578,6 +575,22 @@ guest_addr_t guest_linux_brk(struct guest_linux_mm *memory,
     return result;
 }
 
+static qword_t install_demand_paged_vma(struct guest_linux_mm *memory,
+        struct mmap_selection selection, struct guest_linux_vma_set *candidate,
+        struct guest_linux_vma_set *retired) {
+    qword_t generation = memory->page_table->address_space.generation;
+    if (selection.fixed && !selection.no_replace) {
+        enum guest_page_table_result unmapped =
+                guest_page_table_unmap_range(memory->page_table,
+                        make_range(selection.first, selection.count), true);
+        assert(unmapped == GUEST_PAGE_TABLE_OK);
+    }
+    commit_vma_candidate(memory, candidate, retired);
+    if (memory->page_table->address_space.generation == generation)
+        guest_address_space_changed(&memory->page_table->address_space);
+    return selection.first;
+}
+
 static qword_t guest_linux_mmap_unlocked(struct guest_linux_mm *memory,
         guest_addr_t address, qword_t length, qword_t protection,
         qword_t flags, qword_t fd, qword_t offset,
@@ -587,7 +600,6 @@ static qword_t guest_linux_mmap_unlocked(struct guest_linux_mm *memory,
     if (!decode_permissions(protection, &permissions))
         return linux_error(GUEST_LINUX_EINVAL);
 
-    // iSH 没有 guest swap 预留记账。NORESERVE 不改变页权限或地址空间限额。
     qword_t allowed = GUEST_LINUX_MAP_SHARED | GUEST_LINUX_MAP_PRIVATE |
             GUEST_LINUX_MAP_FIXED | GUEST_LINUX_MAP_ANONYMOUS |
             GUEST_LINUX_MAP_NORESERVE | GUEST_LINUX_MAP_STACK | GUEST_LINUX_MAP_FIXED_NOREPLACE;
@@ -607,6 +619,10 @@ static qword_t guest_linux_mmap_unlocked(struct guest_linux_mm *memory,
         return selection_error;
     qword_t first = selection.first;
     qword_t count = selection.count;
+    if (shared && length > ANONYMOUS_EAGER_LIMIT)
+        return linux_error(GUEST_LINUX_ENOMEM);
+    bool demand_zero = !shared && (protection == GUEST_LINUX_PROT_NONE ||
+            (flags & GUEST_LINUX_MAP_NORESERVE) != 0 || length > ANONYMOUS_EAGER_LIMIT);
     struct guest_linux_vma mapping = {
         .first = (guest_addr_t) first,
         .last = (guest_addr_t) (first +
@@ -616,9 +632,13 @@ static qword_t guest_linux_mmap_unlocked(struct guest_linux_mm *memory,
                 GUEST_LINUX_VMA_SOURCE_ANONYMOUS_PRIVATE,
         .maximum_protection = GUEST_LINUX_PROT_MASK,
     };
+    if (demand_zero)
+        mapping.source = GUEST_LINUX_VMA_SOURCE_ANONYMOUS_DEMAND_ZERO;
     struct guest_linux_vma_set candidate;
     if (!prepare_vma_insert(memory, mapping, &candidate))
         return linux_error(GUEST_LINUX_ENOMEM);
+    if (demand_zero)
+        return install_demand_paged_vma(memory, selection, &candidate, retired);
 
     struct guest_page_range range = make_range(first, count);
     enum guest_page_table_result result = shared ?
@@ -753,18 +773,7 @@ static qword_t guest_linux_mmap_file_unlocked(
     if (!prepare_vma_insert(memory, mapping, &candidate))
         return linux_error(GUEST_LINUX_ENOMEM);
 
-    qword_t generation = memory->page_table->address_space.generation;
-    if (selection.fixed && !selection.no_replace) {
-        enum guest_page_table_result unmapped =
-                guest_page_table_unmap_range(memory->page_table,
-                        make_range(selection.first, selection.count), true);
-        assert(unmapped == GUEST_PAGE_TABLE_OK);
-    }
-    commit_vma_candidate(memory, &candidate, retired);
-    if (memory->page_table->address_space.generation == generation)
-        guest_address_space_changed(
-                &memory->page_table->address_space);
-    return selection.first;
+    return install_demand_paged_vma(memory, selection, &candidate, retired);
 }
 
 qword_t guest_linux_mmap_file_private(struct guest_linux_mm *memory,
@@ -907,6 +916,8 @@ static struct guest_linux_vma make_mremap_mapping(
     }
     if (moved && mapping.source == GUEST_LINUX_VMA_SOURCE_BRK)
         mapping.source = GUEST_LINUX_VMA_SOURCE_ANONYMOUS_PRIVATE;
+    if (private_anonymous_vma(&mapping) && new_size > ANONYMOUS_EAGER_LIMIT)
+        mapping.source = GUEST_LINUX_VMA_SOURCE_ANONYMOUS_DEMAND_ZERO;
     return mapping;
 }
 
@@ -974,7 +985,7 @@ static qword_t expand_mremap_in_place(struct guest_linux_mm *memory,
         return linux_error(GUEST_LINUX_ENOMEM);
 
     qword_t generation = memory->page_table->address_space.generation;
-    if (private_anonymous_vma(source)) {
+    if (private_anonymous_vma(&mapping)) {
         enum guest_page_table_result mapped =
                 guest_page_table_map_zero_range(memory->page_table,
                         make_range(old_address + old_size,
@@ -1024,7 +1035,7 @@ static qword_t move_mremap(struct guest_linux_mm *memory,
         moved = guest_page_table_move_range_replace_zero(
                 memory->page_table, make_range(old_address, old_count),
                 (guest_addr_t) destination, permissions);
-    } else if (new_count > old_count && private_anonymous_vma(source)) {
+    } else if (new_count > old_count && private_anonymous_vma(&destination_mapping)) {
         moved = guest_page_table_move_range_expand_zero(
                 memory->page_table, make_range(old_address, old_count),
                 (guest_addr_t) destination, new_count, permissions);
@@ -1367,8 +1378,8 @@ static void madvise_dontneed_vma(struct guest_linux_mm *memory,
         // 当前模型没有独立于共享 backing 的 PTE/RSS 驻留层。
         return;
     }
-    if (mapping->source == GUEST_LINUX_VMA_SOURCE_FILE_PRIVATE ||
-            mapping->source == GUEST_LINUX_VMA_SOURCE_FILE_SHARED) {
+    if (file_vma_source(mapping->source) ||
+            mapping->source == GUEST_LINUX_VMA_SOURCE_ANONYMOUS_DEMAND_ZERO) {
         struct guest_page_range range = {
             .first = first,
             .page_count = (last - first) >> GUEST_MEMORY_PAGE_BITS,
@@ -1428,13 +1439,16 @@ static qword_t guest_linux_madvise_unlocked(
             qword_t gap_end = mapping == NULL || mapping->first >= end ?
                     end : mapping->first;
             while (cursor < gap_end) {
-                if (page_is_mapped(memory, cursor)) {
-                    if (advice == GUEST_LINUX_MADV_DONTNEED)
-                        return linux_error(GUEST_LINUX_EINVAL);
-                } else {
+                qword_t page = guest_page_table_next_mapped(memory->page_table, cursor, gap_end);
+                if (page != cursor)
                     unmapped = true;
+                if (page == gap_end) {
+                    cursor = gap_end;
+                    break;
                 }
-                cursor += GUEST_MEMORY_PAGE_SIZE;
+                if (advice == GUEST_LINUX_MADV_DONTNEED)
+                    return linux_error(GUEST_LINUX_EINVAL);
+                cursor = page + GUEST_MEMORY_PAGE_SIZE;
             }
             continue;
         }

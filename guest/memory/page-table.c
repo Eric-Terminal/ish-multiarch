@@ -65,6 +65,35 @@ static struct guest_page_mapping *find_mapping(struct guest_page_table *table,
     return mapping->backing == NULL ? NULL : mapping;
 }
 
+guest_addr_t guest_page_table_next_mapped(struct guest_page_table *table,
+        guest_addr_t first, guest_addr_t end) {
+    while (first < end) {
+        // 缺失的页表节点覆盖整段空洞，预留数 GiB 时也无需逐页探测。
+        struct guest_page_table_node *node = table->root;
+        unsigned shift = 39;
+        for (; shift > 21; shift -= GUEST_PAGE_TABLE_INDEX_BITS) {
+            node = node->entries[page_index(first, shift)];
+            if (node == NULL)
+                break;
+        }
+        if (node != NULL) {
+            struct guest_page_table_leaf *leaf =
+                    node->entries[page_index(first, shift)];
+            if (leaf != NULL) {
+                for (unsigned i = page_index(first, GUEST_MEMORY_PAGE_BITS);
+                        i < GUEST_PAGE_TABLE_ENTRY_COUNT && first < end; i++) {
+                    if (leaf->entries[i].backing != NULL)
+                        return first;
+                    first += GUEST_MEMORY_PAGE_SIZE;
+                }
+                continue;
+            }
+        }
+        first = ((first >> shift) + 1) << shift;
+    }
+    return end;
+}
+
 static bool set_nonfile_origin(struct guest_page_mapping *mapping,
         enum guest_page_origin origin, bool shared_backing) {
     assert(origin == GUEST_PAGE_ORIGIN_ANONYMOUS ||
@@ -949,16 +978,13 @@ enum guest_page_table_result guest_page_table_unmap_range(
     }
 
     bool changed = false;
-    page = range.first;
-    for (qword_t i = 0; i < range.page_count; i++) {
+    guest_addr_t end = range.first + (range.page_count << GUEST_MEMORY_PAGE_BITS);
+    for (page = guest_page_table_next_mapped(table, range.first, end);
+            page < end;
+            page = guest_page_table_next_mapped(table, page + GUEST_MEMORY_PAGE_SIZE, end)) {
         enum guest_page_table_result result = unmap_page(table, page);
-        if (result == GUEST_PAGE_TABLE_OK) {
-            changed = true;
-        } else if (result != GUEST_PAGE_TABLE_NOT_MAPPED) {
-            assert(false);
-            return result;
-        }
-        page += GUEST_MEMORY_PAGE_SIZE;
+        assert(result == GUEST_PAGE_TABLE_OK);
+        changed = true;
     }
     if (changed)
         guest_address_space_changed(&table->address_space);
@@ -1012,15 +1038,17 @@ static enum guest_page_table_result remap_range(
             (qword_t) destination.first < source_end)
         return GUEST_PAGE_TABLE_INVALID_ADDRESS;
 
-    guest_addr_t destination_page = destination.first;
-    for (qword_t index = 0; index < destination.page_count; index++) {
-        if (find_mapping(table, destination_page) != NULL)
-            return GUEST_PAGE_TABLE_ALREADY_MAPPED;
-        destination_page += GUEST_MEMORY_PAGE_SIZE;
-    }
+    if (guest_page_table_next_mapped(table, destination.first, destination_end) < destination_end)
+        return GUEST_PAGE_TABLE_ALREADY_MAPPED;
 
     guest_addr_t source_page = source.first;
-    for (qword_t index = 0; index < source.page_count; index++) {
+    while ((mode == REMAP_RANGE_ALIAS_SHARED || mode == REMAP_RANGE_MOVE_REPLACE_ZERO) &&
+            source_page < source_end) {
+        if (mode == REMAP_RANGE_ALIAS_SHARED) {
+            source_page = guest_page_table_next_mapped(table, source_page, source_end);
+            if (source_page == source_end)
+                break;
+        }
         struct guest_page_mapping *mapping =
                 find_mapping(table, source_page);
         if (mode == REMAP_RANGE_ALIAS_SHARED && mapping != NULL &&
@@ -1037,9 +1065,6 @@ static enum guest_page_table_result remap_range(
     }
 
     struct guest_page_backing **zero_backings = NULL;
-    size_t count = (size_t) source.page_count;
-    if ((qword_t) count != source.page_count)
-        return GUEST_PAGE_TABLE_OUT_OF_MEMORY;
     qword_t zero_count_qword = mode == REMAP_RANGE_MOVE_REPLACE_ZERO ?
             source.page_count : mode == REMAP_RANGE_MOVE_EXPAND_ZERO ?
             destination.page_count - source.page_count : 0;
@@ -1063,26 +1088,17 @@ static enum guest_page_table_result remap_range(
         }
     }
 
-    source_page = source.first;
-    destination_page = destination.first;
-    for (qword_t index = 0; index < source.page_count; index++) {
-        if (find_mapping(table, source_page) != NULL) {
-            struct guest_page_mapping *destination_mapping;
-            enum guest_page_table_result prepared =
-                    prepare_remap_mapping_slot(table, destination_page,
-                            &destination_mapping);
-            if (prepared != GUEST_PAGE_TABLE_OK) {
-                release_prepared_zero_backings(
-                        zero_backings, zero_count);
-                return prepared;
-            }
-            assert(destination_mapping->backing == NULL);
+    // 源区间只需为驻留页准备目标槽，扩展出的零页尾段则逐页准备。
+    qword_t source_span = source_end - source.first;
+    guest_addr_t destination_page = destination.first;
+    while (destination_page < destination_end) {
+        qword_t offset = destination_page - destination.first;
+        if (offset < source_span) {
+            source_page = guest_page_table_next_mapped(table, source.first + offset, source_end);
+            destination_page = destination.first + (source_page - source.first);
+            if (destination_page == destination_end)
+                break;
         }
-        source_page += GUEST_MEMORY_PAGE_SIZE;
-        destination_page += GUEST_MEMORY_PAGE_SIZE;
-    }
-    for (qword_t index = source.page_count;
-            index < destination.page_count; index++) {
         struct guest_page_mapping *destination_mapping;
         enum guest_page_table_result prepared =
                 prepare_remap_mapping_slot(table, destination_page,
@@ -1096,40 +1112,37 @@ static enum guest_page_table_result remap_range(
     }
 
     bool changed = false;
-    source_page = source.first;
-    destination_page = destination.first;
-    for (size_t index = 0; index < count; index++) {
+    for (source_page = guest_page_table_next_mapped(table, source.first, source_end);
+            source_page < source_end;
+            source_page = guest_page_table_next_mapped(table,
+                    source_page + GUEST_MEMORY_PAGE_SIZE, source_end)) {
+        qword_t offset = source_page - source.first;
+        destination_page = destination.first + offset;
         struct guest_page_mapping *source_mapping =
                 find_mapping(table, source_page);
-        if (source_mapping != NULL) {
-            struct guest_page_mapping *destination_mapping =
-                    find_mapping_slot(table, destination_page);
-            assert(destination_mapping != NULL &&
-                    destination_mapping->backing == NULL);
-            if (mode == REMAP_RANGE_ALIAS_SHARED) {
-                assert(source_mapping->shared_backing);
-                guest_page_backing_retain(source_mapping->backing);
-                guest_file_source_retain(source_mapping->file_source);
-                *destination_mapping = *source_mapping;
-            } else {
-                *destination_mapping = *source_mapping;
-                if (mode == REMAP_RANGE_MOVE_REPLACE_ZERO) {
-                    *source_mapping = (struct guest_page_mapping) {
-                        .backing = zero_backings[index],
-                        .permissions = zero_permissions,
-                        .origin = GUEST_PAGE_ORIGIN_ANONYMOUS,
-                    };
-                    zero_backings[index] = NULL;
-                } else {
-                    *source_mapping = (struct guest_page_mapping) {0};
-                }
-            }
-            changed = true;
+        struct guest_page_mapping *destination_mapping =
+                find_mapping_slot(table, destination_page);
+        assert(destination_mapping != NULL && destination_mapping->backing == NULL);
+        *destination_mapping = *source_mapping;
+        if (mode == REMAP_RANGE_ALIAS_SHARED) {
+            assert(source_mapping->shared_backing);
+            guest_page_backing_retain(source_mapping->backing);
+            guest_file_source_retain(source_mapping->file_source);
+        } else if (mode == REMAP_RANGE_MOVE_REPLACE_ZERO) {
+            size_t index = offset >> GUEST_MEMORY_PAGE_BITS;
+            *source_mapping = (struct guest_page_mapping) {
+                .backing = zero_backings[index],
+                .permissions = zero_permissions,
+                .origin = GUEST_PAGE_ORIGIN_ANONYMOUS,
+            };
+            zero_backings[index] = NULL;
+        } else {
+            *source_mapping = (struct guest_page_mapping) {0};
         }
-        source_page += GUEST_MEMORY_PAGE_SIZE;
-        destination_page += GUEST_MEMORY_PAGE_SIZE;
+        changed = true;
     }
     if (mode == REMAP_RANGE_MOVE_EXPAND_ZERO) {
+        destination_page = destination.first + source_span;
         for (size_t index = 0; index < zero_count; index++) {
             struct guest_page_mapping *destination_mapping =
                     find_mapping_slot(table, destination_page);
@@ -1147,11 +1160,13 @@ static enum guest_page_table_result remap_range(
     }
     if (mode == REMAP_RANGE_MOVE ||
             mode == REMAP_RANGE_MOVE_EXPAND_ZERO) {
-        source_page = source.first;
-        for (qword_t index = 0; index < source.page_count; index++) {
-            prune_empty_path(table, source_page);
-            source_page += GUEST_MEMORY_PAGE_SIZE;
-        }
+        // 迁移完成后再裁剪源节点，避免提前释放同一棵树里尚未写入的目标槽。
+        guest_addr_t moved_end = destination.first + source_span;
+        for (destination_page = guest_page_table_next_mapped(table, destination.first, moved_end);
+                destination_page < moved_end;
+                destination_page = guest_page_table_next_mapped(table,
+                        destination_page + GUEST_MEMORY_PAGE_SIZE, moved_end))
+            prune_empty_path(table, source.first + (destination_page - destination.first));
     }
     release_prepared_zero_backings(zero_backings, zero_count);
     if (changed)
@@ -1247,14 +1262,15 @@ enum guest_page_table_result guest_page_table_protect_present_range(
         return GUEST_PAGE_TABLE_INVALID_ADDRESS;
 
     bool changed = false;
-    guest_addr_t page = range.first;
-    for (qword_t index = 0; index < range.page_count; index++) {
+    guest_addr_t end = range.first + (range.page_count << GUEST_MEMORY_PAGE_BITS);
+    for (guest_addr_t page = guest_page_table_next_mapped(table, range.first, end);
+            page < end;
+            page = guest_page_table_next_mapped(table, page + GUEST_MEMORY_PAGE_SIZE, end)) {
         struct guest_page_mapping *mapping = find_mapping(table, page);
-        if (mapping != NULL && mapping->permissions != permissions) {
+        if (mapping->permissions != permissions) {
             mapping->permissions = permissions;
             changed = true;
         }
-        page += GUEST_MEMORY_PAGE_SIZE;
     }
     if (changed)
         guest_address_space_changed(&table->address_space);

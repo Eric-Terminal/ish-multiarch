@@ -5,9 +5,6 @@
 #include "guest/linux/vma.h"
 #include "guest/memory/page-table.h"
 
-// 固定 arena 只限制非 fixed 映射的搜索成本，不限制 VMA 表达范围。
-#define GUEST_LINUX_MMAP_ARENA_SIZE (UINT64_C(128) * 1024 * 1024)
-
 struct guest_linux_mm {
     struct guest_page_table *page_table;
     guest_addr_t start_brk;

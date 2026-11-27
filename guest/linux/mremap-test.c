@@ -483,6 +483,42 @@ static void test_dontunmap_shared_duplicate_and_fork(void) {
     assert(guest_page_backing_test_live_count() == 0);
 }
 
+static void test_sparse_private_reservation(void) {
+    struct memory_fixture fixture;
+    fixture_init(&fixture);
+    const qword_t size = UINT64_C(4) << 30;
+    guest_addr_t base = fixture.memory.mmap_base;
+    guest_addr_t dest = base + 2 * size;
+    // 从已有数据页扩大映射，覆盖移动时保留旧数据、空洞按需补零的路径。
+    map_anonymous(&fixture, base, 1, false);
+    write_byte(&fixture.tlb, base, 42);
+    assert(guest_linux_mremap(&fixture.memory, base, GUEST_MEMORY_PAGE_SIZE,
+            size, 0, 0) == base);
+    assert(guest_page_backing_test_live_count() == 1);
+    write_byte(&fixture.tlb, base + size - 1, 24);
+    assert(guest_page_backing_test_live_count() == 2);
+    assert(guest_linux_mremap(&fixture.memory, base, size, size,
+            GUEST_LINUX_MREMAP_MAYMOVE | GUEST_LINUX_MREMAP_FIXED, dest) == dest);
+    assert_unmapped_fault(&fixture.tlb, base);
+    assert(read_byte(&fixture.tlb, dest) == 42);
+    assert(read_byte(&fixture.tlb, dest + size - 1) == 24);
+    assert(guest_linux_madvise(&fixture.memory, dest, size, GUEST_LINUX_MADV_DONTNEED) == 0);
+    assert(guest_page_backing_test_live_count() == 0);
+    assert(read_byte(&fixture.tlb, dest + size - 1) == 0);
+    assert(guest_page_backing_test_live_count() == 1);
+    struct guest_page_table child_table;
+    struct guest_linux_mm child_memory;
+    assert(guest_linux_mm_clone(&child_memory, &child_table, &fixture.memory));
+    struct guest_tlb child_tlb;
+    guest_tlb_init(&child_tlb, &child_table.address_space);
+    write_byte(&child_tlb, dest + GUEST_MEMORY_PAGE_SIZE, 17);
+    assert(read_byte(&fixture.tlb, dest + GUEST_MEMORY_PAGE_SIZE) == 0);
+    assert(read_byte(&child_tlb, dest + GUEST_MEMORY_PAGE_SIZE) == 17);
+    guest_linux_mm_destroy(&child_memory);
+    guest_page_table_destroy(&child_table);
+    fixture_destroy(&fixture);
+}
+
 int main(void) {
     guest_page_backing_test_fail_allocation_at(SIZE_MAX);
     guest_page_table_test_fail_remap_allocation_at(SIZE_MAX);
@@ -491,6 +527,7 @@ int main(void) {
     test_move_growth_and_failures();
     test_fixed_shrink_and_failure_side_effects();
     test_dontunmap_shared_duplicate_and_fork();
+    test_sparse_private_reservation();
     assert(guest_page_backing_test_live_count() == 0);
     return 0;
 }

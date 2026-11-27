@@ -121,6 +121,9 @@ enum guest_page_table_result guest_page_table_map_zero_shared_range(
 enum guest_page_table_result guest_page_table_unmap_range(
         struct guest_page_table *table, struct guest_page_range range,
         bool allow_holes);
+// 在已锁定、页对齐的区间里查找驻留页，找不到时返回 end。
+guest_addr_t guest_page_table_next_mapped(struct guest_page_table *table,
+        guest_addr_t first, guest_addr_t end);
 // 调用方持有页表写事务；目标范围必须为空，源空洞会在目标保留为空洞。
 // 驻留映射的 backing、文件来源和 COW/共享属性按所有权整体迁移。
 enum guest_page_table_result guest_page_table_move_range(

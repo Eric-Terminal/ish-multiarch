@@ -134,6 +134,11 @@ static void test_conflict_rollback(void) {
     assert(same_page == occupied);
     assert(same_page[0] == 0xa5);
     assert(permissions == GUEST_MEMORY_READ);
+    assert(guest_linux_mmap(&memory, BRK_BASE, GUEST_MEMORY_PAGE_SIZE, 0,
+            GUEST_LINUX_MAP_PRIVATE | GUEST_LINUX_MAP_ANONYMOUS | GUEST_LINUX_MAP_FIXED,
+            UINT64_MAX, 0) == BRK_BASE);
+    assert(guest_linux_brk(&memory, BRK_BASE + 1) == BRK_BASE);
+    assert_not_mapped(&table, BRK_BASE);
     destroy_memory(&memory, &table);
 }
 
@@ -177,9 +182,7 @@ static void test_busybox_mmap_paths(void) {
                     GUEST_LINUX_MAP_ANONYMOUS,
             UINT64_MAX, 0);
     assert(result == BRK_BASE);
-    byte_t *guard = lookup_page(&table, BRK_BASE, 0);
-    for (size_t i = 0; i < GUEST_MEMORY_PAGE_SIZE; i++)
-        assert(guard[i] == 0);
+    assert_not_mapped(&table, BRK_BASE);
 
     struct guest_tlb tlb;
     guest_tlb_init(&tlb, &table.address_space);
@@ -312,16 +315,21 @@ static void test_mmap_validation(void) {
     assert((sqword_t) stack >= 0);
     lookup_page(&table, (guest_addr_t) stack,
             GUEST_MEMORY_READ | GUEST_MEMORY_WRITE);
-    // V8 的 GCInfoTable 先以 PROT_NONE 预留 512 KiB，再按需开放页面。
-    qword_t reservation = guest_linux_mmap(&memory, 0, 512 * 1024, 0,
+    // V8 先预留地址，再开放其中的小段。未触及的页始终不占宿主 backing。
+    const qword_t reserved_size = UINT64_C(4) << 30;
+    qword_t reservation = guest_linux_mmap(&memory, 0, reserved_size, 0,
             private_anonymous | GUEST_LINUX_MAP_NORESERVE, UINT64_MAX, 0);
     assert((sqword_t) reservation >= 0);
-    lookup_page(&table, (guest_addr_t) reservation, 0);
-    assert(guest_linux_mprotect(&memory, reservation, GUEST_MEMORY_PAGE_SIZE,
+    qword_t end = reservation + reserved_size;
+    assert(guest_page_table_next_mapped(&table, reservation, end) == end);
+    assert(guest_linux_mmap(&memory, end - GUEST_MEMORY_PAGE_SIZE, GUEST_MEMORY_PAGE_SIZE,
+            0, private_anonymous | GUEST_LINUX_MAP_FIXED_NOREPLACE, UINT64_MAX, 0) ==
+            encoded_error(GUEST_LINUX_EEXIST));
+    assert(guest_linux_mprotect(&memory, reservation, reserved_size,
             GUEST_LINUX_PROT_READ | GUEST_LINUX_PROT_WRITE) == 0);
-    lookup_page(&table, (guest_addr_t) reservation, GUEST_MEMORY_READ | GUEST_MEMORY_WRITE);
-    lookup_page(&table, (guest_addr_t) reservation + GUEST_MEMORY_PAGE_SIZE, 0);
-    assert(guest_linux_munmap(&memory, reservation, 512 * 1024) == 0);
+    assert(guest_page_table_next_mapped(&table, reservation, end) == end);
+    assert(guest_linux_munmap(&memory, reservation, reserved_size) == 0);
+    assert(guest_page_table_next_mapped(&table, reservation, end) == end);
     assert(guest_linux_mmap(&memory, 0, GUEST_MEMORY_PAGE_SIZE, 0,
             private_anonymous, UINT64_MAX, 1) ==
             encoded_error(GUEST_LINUX_EINVAL));
