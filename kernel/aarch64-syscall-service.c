@@ -161,6 +161,8 @@ enum aarch64_linux_syscall_number {
     AARCH64_LINUX_SYS_SETITIMER = 103,
     AARCH64_LINUX_SYS_CLOCK_GETTIME = 113,
     AARCH64_LINUX_SYS_CLOCK_GETRES = 114,
+    AARCH64_LINUX_SYS_SCHED_GETSCHEDULER = 120,
+    AARCH64_LINUX_SYS_SCHED_GETPARAM = 121,
     AARCH64_LINUX_SYS_SCHED_GETAFFINITY = 123,
     AARCH64_LINUX_SYS_KILL = 129,
     AARCH64_LINUX_SYS_TKILL = 130,
@@ -428,6 +430,34 @@ static qword_t dispatch_clone3(
     return syscall_result((sdword_t) sys_clone_aarch64(
             legacy_flags, stack_pointer, args.parent_tid,
             args.tls, args.child_tid, fault));
+}
+
+static qword_t dispatch_sched_query(
+        const struct guest_linux_syscall_context *context,
+        const struct guest_linux_syscall *syscall, struct task *task,
+        struct guest_linux_user_fault *fault) {
+    pid_t_ pid = syscall_pid(syscall->arguments[0]);
+    qword_t address = syscall->arguments[1];
+    bool getparam = syscall->number == AARCH64_LINUX_SYS_SCHED_GETPARAM;
+    if (pid < 0 || (getparam && address == 0))
+        return syscall_result(_EINVAL);
+    if (pid != 0 && pid != task->pid) {
+        lock(&pids_lock);
+        bool exists = pid_get_task_zombie((dword_t) pid) != NULL;
+        unlock(&pids_lock);
+        if (!exists)
+            return syscall_result(_ESRCH);
+    }
+    if (!getparam)
+        return syscall_result(sys_sched_getscheduler(pid));
+
+    // iSH 使用普通调度策略，该策略下 Linux 的实时优先级始终为零。
+    const sdword_t priority = 0;
+    if (!aarch64_user_range_fits(address, sizeof(priority)))
+        return user_range_error(fault, address, GUEST_MEMORY_WRITE);
+    if (!context->user.write(context->user.opaque, address, &priority, sizeof(priority), fault))
+        return syscall_result(_EFAULT);
+    return 0;
 }
 
 static qword_t dispatch_sched_getaffinity(
@@ -4526,6 +4556,9 @@ static qword_t dispatch_syscall_inner(
         case AARCH64_LINUX_SYS_CLOCK_GETRES:
             return aarch64_linux_dispatch_clock_query(context, syscall, fault,
                     syscall->number == AARCH64_LINUX_SYS_CLOCK_GETRES);
+        case AARCH64_LINUX_SYS_SCHED_GETSCHEDULER:
+        case AARCH64_LINUX_SYS_SCHED_GETPARAM:
+            return dispatch_sched_query(context, syscall, task, fault);
         case AARCH64_LINUX_SYS_SCHED_GETAFFINITY:
             return dispatch_sched_getaffinity(
                     context, syscall, fault);

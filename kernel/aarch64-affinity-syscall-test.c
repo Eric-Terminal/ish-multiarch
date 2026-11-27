@@ -174,10 +174,40 @@ static int test_output_faults(struct task *task) {
     return 0;
 }
 
+static int test_thread_scheduling(struct task *task) {
+    struct user_probe probe;
+    reset_probe(&probe);
+    struct guest_linux_user_fault fault = {0};
+    const struct guest_linux_syscall_context context = {
+        .task_opaque = task, .user = {.opaque = &probe, .write = write_user},
+    };
+    struct guest_linux_syscall call = {.number = 120};
+    CHECK(ish_aarch64_linux_syscall_service.dispatch(&context, &call, &fault) == 0 &&
+            probe.writes == 0, "当前线程使用普通调度策略");
+    call.number = 121;
+    call.arguments[1] = MASK_ADDRESS;
+    CHECK(ish_aarch64_linux_syscall_service.dispatch(&context, &call, &fault) == 0 &&
+            probe.last_write_size == 4 && memcmp(probe.bytes + 5, (byte_t[4]){0}, 4) == 0,
+            "调度参数写回四字节零优先级");
+    call.arguments[0] = MAX_PID + 1;
+    CHECK(ish_aarch64_linux_syscall_service.dispatch(&context, &call, &fault) ==
+            (qword_t) (sqword_t) _ESRCH, "不存在的线程返回 ESRCH");
+    call.arguments[0] = UINT64_MAX;
+    CHECK(ish_aarch64_linux_syscall_service.dispatch(&context, &call, &fault) ==
+            (qword_t) (sqword_t) _EINVAL, "拒绝负线程 ID");
+    call.arguments[0] = 0;
+    call.arguments[1] = UINT64_MAX;
+    CHECK(ish_aarch64_linux_syscall_service.dispatch(&context, &call, &fault) ==
+            (qword_t) (sqword_t) _EFAULT, "坏地址返回 EFAULT");
+    return 0;
+}
+
 int main(void) {
     struct task task = {0};
     current = &task;
     int result = test_online_mask(&task);
+    if (result == 0)
+        result = test_thread_scheduling(&task);
     if (result == 0)
         result = test_size_and_pid_errors(&task);
     if (result == 0)
