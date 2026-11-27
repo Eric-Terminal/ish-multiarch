@@ -299,7 +299,7 @@ static int boottime_now(struct timer_time *time) {
 #endif
 }
 
-static int clock_time_now(sdword_t clock, struct timer_time *time) {
+static int query_clock(sdword_t clock, bool resolution, struct timer_time *time) {
     clockid_t host_clock;
     switch (clock) {
         case CLOCK_REALTIME_:
@@ -316,31 +316,43 @@ static int clock_time_now(sdword_t clock, struct timer_time *time) {
             break;
         case CLOCK_PROCESS_CPUTIME_ID_:
         case CLOCK_THREAD_CPUTIME_ID_:
-            *time = cpu_time_now();
+            // rusage 的用户态和内核态累计值均以微秒计。
+            *time = resolution ? (struct timer_time) {.nsec = 1000} : cpu_time_now();
             return 0;
         case CLOCK_BOOTTIME_:
         case CLOCK_BOOTTIME_ALARM_:
-            return boottime_now(time);
+            if (!resolution)
+                return boottime_now(time);
+#ifdef __APPLE__
+            // mach_continuous_time 与 RAW 时钟使用同一硬件时基。
+            host_clock = CLOCK_MONOTONIC_RAW;
+#else
+            host_clock = CLOCK_BOOTTIME;
+#endif
+            break;
         default:
             return _EINVAL;
     }
 
     struct timespec value;
-    if (clock_gettime(host_clock, &value) < 0)
+    int status = resolution ? clock_getres(host_clock, &value) :
+            clock_gettime(host_clock, &value);
+    if (status < 0)
         return errno_map();
     *time = timer_time_from_timespec(value);
     return 0;
 }
 
-qword_t aarch64_linux_dispatch_clock_gettime(
+qword_t aarch64_linux_dispatch_clock_query(
         const struct guest_linux_syscall_context *context,
         const struct guest_linux_syscall *syscall,
-        struct guest_linux_user_fault *fault) {
+        struct guest_linux_user_fault *fault, bool resolution) {
     struct timer_time time;
-    int error = clock_time_now(
-            (sdword_t) (dword_t) syscall->arguments[0], &time);
+    int error = query_clock(time_syscall_int(syscall->arguments[0]), resolution, &time);
     if (error < 0)
         return time_result(error);
+    if (resolution && syscall->arguments[1] == 0)
+        return 0;
     return write_guest_timespec(
             context, syscall->arguments[1], time, fault);
 }

@@ -1420,6 +1420,66 @@ static const byte_t expected_stat[128] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 
+static int test_runtime_queries(struct task_fixture *fixture,
+        struct user_memory *memory, struct guest_linux_user_fault *fault) {
+    const dword_t versions[] = {UINT32_C(0x19980330), UINT32_C(0x20071026),
+            UINT32_C(0x20080522)};
+    const byte_t empty_sets[24] = {0};
+    const qword_t output = USER_BASE + 17;
+    for (unsigned i = 0; i < array_size(versions); i++) {
+        dword_t header[] = {versions[i], 0};
+        memcpy(memory->bytes, header, sizeof(header));
+        memset(memory->bytes + 16, 0xa5, 26);
+        unsigned size = i == 0 ? 12 : 24;
+        CHECK(invoke(fixture, memory, fault, 90, USER_BASE, output, 0, 0) == 0 &&
+                memcmp(memory->bytes + 17, empty_sets, size) == 0 &&
+                memory->bytes[16] == 0xa5 && memory->bytes[17 + size] == 0xa5,
+                "capget 按 ABI 版本仅写入一组或两组能力字");
+    }
+    size_t last_word = sizeof(memory->bytes) - sizeof(dword_t);
+    memset(memory->bytes + last_word, 0, sizeof(dword_t));
+    CHECK(invoke(fixture, memory, fault, 90, USER_BASE + last_word, 0, 0, 0) == 0 &&
+            memcmp(memory->bytes + last_word, &versions[2], sizeof(dword_t)) == 0,
+            "NULL 数据指针只协商版本，无需读取页外 pid");
+    CHECK(invoke(fixture, memory, fault, 90, USER_BASE + last_word, output, 0, 0) ==
+            encoded_error(_EFAULT), "有效版本查询数据时要求 pid 可读");
+    dword_t header[] = {0, UINT32_MAX};
+    memcpy(memory->bytes, header, sizeof(header));
+    CHECK(invoke(fixture, memory, fault, 90, USER_BASE, output, 0, 0) ==
+            encoded_error(_EINVAL) && memcmp(memory->bytes, &versions[2], 4) == 0,
+            "未知版本优先返回 EINVAL 并写回首选版本");
+    CHECK(invoke(fixture, memory, fault, 90, USER_BASE, output, 0, 0) ==
+            encoded_error(_EINVAL), "负 pid 返回 EINVAL");
+    header[0] = versions[2];
+    header[1] = INT32_MAX;
+    memcpy(memory->bytes, header, sizeof(header));
+    CHECK(invoke(fixture, memory, fault, 90, USER_BASE, output, 0, 0) ==
+            encoded_error(_ESRCH), "不存在的 pid 返回 ESRCH");
+    header[1] = 0;
+    memcpy(memory->bytes, header, sizeof(header));
+    CHECK(invoke(fixture, memory, fault, 90, USER_BASE, UINT64_MAX, 0, 0) ==
+            encoded_error(_EFAULT), "能力集不可写时返回 EFAULT");
+
+    for (dword_t clock = CLOCK_REALTIME_; clock <= CLOCK_BOOTTIME_ALARM_; clock++) {
+        struct aarch64_linux_timespec res;
+        CHECK(invoke(fixture, memory, fault, 114, clock, output, 0, 0) == 0,
+                "clock_getres 支持各个已实现的时钟");
+        memcpy(&res, memory->bytes + 17, sizeof(res));
+        CHECK(res.sec == 0 && res.nsec > 0 && res.nsec < 1000000000,
+                "以 AArch64 timespec 返回规范化的时钟分辨率");
+    }
+    CHECK(invoke(fixture, memory, fault, 114, CLOCK_MONOTONIC_, 0, 0, 0) == 0 &&
+            invoke(fixture, memory, fault, 114, UINT64_MAX, 0, 0, 0) ==
+                    encoded_error(_EINVAL), "空输出仍验证时钟 ID");
+    CHECK(invoke(fixture, memory, fault, 114, CLOCK_MONOTONIC_, UINT64_MAX, 0, 0) ==
+            encoded_error(_EFAULT), "时钟分辨率输出地址无效时返回 EFAULT");
+    reset_user_access(memory);
+    CHECK(invoke(fixture, memory, fault, 425, 8, output, 0, 0) == encoded_error(_ENOSYS) &&
+            memory->read_calls == 0 && memory->write_calls == 0,
+            "未提供 ring 时保留 ENOSYS 探测语义");
+    return 0;
+}
+
 int main(void) {
     struct kernel_probe kernel = {
         .ioctl_output = UINT32_C(0x78563412),
@@ -1470,6 +1530,8 @@ int main(void) {
     reset_user_access(&memory);
     struct guest_linux_user_fault fault;
 
+    CHECK(test_runtime_queries(&fixture, &memory, &fault) == 0, "运行时能力与时钟查询");
+    reset_user_access(&memory);
     if (test_pselect6(&fixture, &memory, &fault, &io) != 0) {
         (void) destroy_fixture(&fixture);
         return 1;

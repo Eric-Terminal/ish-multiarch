@@ -152,6 +152,7 @@ enum aarch64_linux_syscall_number {
     AARCH64_LINUX_SYS_TIMERFD_SETTIME = 86,
     AARCH64_LINUX_SYS_TIMERFD_GETTIME = 87,
     AARCH64_LINUX_SYS_UTIMENSAT = 88,
+    AARCH64_LINUX_SYS_CAPGET = 90,
     AARCH64_LINUX_SYS_FUTEX = 98,
     AARCH64_LINUX_SYS_SET_ROBUST_LIST = 99,
     AARCH64_LINUX_SYS_GET_ROBUST_LIST = 100,
@@ -159,6 +160,7 @@ enum aarch64_linux_syscall_number {
     AARCH64_LINUX_SYS_GETITIMER = 102,
     AARCH64_LINUX_SYS_SETITIMER = 103,
     AARCH64_LINUX_SYS_CLOCK_GETTIME = 113,
+    AARCH64_LINUX_SYS_CLOCK_GETRES = 114,
     AARCH64_LINUX_SYS_SCHED_GETAFFINITY = 123,
     AARCH64_LINUX_SYS_KILL = 129,
     AARCH64_LINUX_SYS_TKILL = 130,
@@ -214,6 +216,7 @@ enum aarch64_linux_syscall_number {
     AARCH64_LINUX_SYS_GETRANDOM = 278,
     AARCH64_LINUX_SYS_PREADV2 = 286,
     AARCH64_LINUX_SYS_PWRITEV2 = 287,
+    AARCH64_LINUX_SYS_IO_URING_SETUP = 425,
     AARCH64_LINUX_SYS_CLONE3 = 435,
     AARCH64_LINUX_SYS_FACCESSAT2 = 439,
     AARCH64_LINUX_SYS_FUTEX_WAITV = 449,
@@ -4190,6 +4193,56 @@ static qword_t dispatch_prlimit64(
     return 0;
 }
 
+static qword_t dispatch_capget(
+        const struct guest_linux_syscall_context *context,
+        const struct guest_linux_syscall *syscall,
+        struct task *task, struct guest_linux_user_fault *fault) {
+    const dword_t version1 = UINT32_C(0x19980330);
+    const dword_t version2 = UINT32_C(0x20071026);
+    const dword_t version3 = UINT32_C(0x20080522);
+    qword_t header = syscall->arguments[0];
+    qword_t data = syscall->arguments[1];
+    dword_t version;
+    if (!aarch64_user_range_fits(header, sizeof(version)))
+        return user_range_error(fault, header, GUEST_MEMORY_READ);
+    if (!context->user.read(context->user.opaque, header, &version, sizeof(version), fault))
+        return syscall_result(_EFAULT);
+
+    // libcap 允许只传 version 字段探测 ABI，此时不能提前读取 pid。
+    if (version != version1 && version != version2 && version != version3) {
+        if (!context->user.write(context->user.opaque, header, &version3, sizeof(version3), fault))
+            return syscall_result(_EFAULT);
+        return data == 0 ? 0 : syscall_result(_EINVAL);
+    }
+    if (data == 0)
+        return 0;
+    sdword_t pid;
+    qword_t pid_address = header + sizeof(version);
+    if (!aarch64_user_range_fits(pid_address, sizeof(pid)))
+        return user_range_error(fault, pid_address, GUEST_MEMORY_READ);
+    if (!context->user.read(context->user.opaque, pid_address, &pid, sizeof(pid), fault))
+        return syscall_result(_EFAULT);
+    if (pid < 0)
+        return syscall_result(_EINVAL);
+    if (pid != 0 && pid != task->pid) {
+        lock(&pids_lock);
+        bool exists = pid_get_task_zombie((dword_t) pid) != NULL;
+        unlock(&pids_lock);
+        if (!exists)
+            return syscall_result(_ESRCH);
+    }
+
+    // iSH 按 guest UID 检查权限，没有独立授予的 capability；每组依次为
+    // effective、permitted、inheritable。v1 只复制低位的一组。
+    const dword_t sets[2][3] = {0};
+    dword_t size = version == version1 ? sizeof(sets[0]) : sizeof(sets);
+    if (!aarch64_user_range_fits(data, size))
+        return user_range_error(fault, data, GUEST_MEMORY_WRITE);
+    if (!context->user.write(context->user.opaque, data, sets, size, fault))
+        return syscall_result(_EFAULT);
+    return 0;
+}
+
 static qword_t dispatch_prctl(
         const struct guest_linux_syscall_context *context,
         const struct guest_linux_syscall *syscall,
@@ -4407,6 +4460,8 @@ static qword_t dispatch_syscall_inner(
         case AARCH64_LINUX_SYS_UTIMENSAT:
             return dispatch_utimensat(
                     context, syscall, task, fault);
+        case AARCH64_LINUX_SYS_CAPGET:
+            return dispatch_capget(context, syscall, task, fault);
         case AARCH64_LINUX_SYS_FUTEX:
             if (!task_has_aarch64_process(task))
                 return syscall_result(_EINVAL);
@@ -4468,8 +4523,9 @@ static qword_t dispatch_syscall_inner(
             return aarch64_linux_dispatch_setitimer(
                     context, syscall, task, fault);
         case AARCH64_LINUX_SYS_CLOCK_GETTIME:
-            return aarch64_linux_dispatch_clock_gettime(
-                    context, syscall, fault);
+        case AARCH64_LINUX_SYS_CLOCK_GETRES:
+            return aarch64_linux_dispatch_clock_query(context, syscall, fault,
+                    syscall->number == AARCH64_LINUX_SYS_CLOCK_GETRES);
         case AARCH64_LINUX_SYS_SCHED_GETAFFINITY:
             return dispatch_sched_getaffinity(
                     context, syscall, fault);
@@ -4637,6 +4693,9 @@ static qword_t dispatch_syscall_inner(
             return dispatch_writev_at(context, syscall, task, fault,
                     offset != -1, offset == -1 ? 0 : offset, flags);
         }
+        case AARCH64_LINUX_SYS_IO_URING_SETUP:
+            // 当前内核没有 ring 后端；libuv 以 ENOSYS 探测并选择备用 I/O 路径。
+            return syscall_result(_ENOSYS);
         default: {
 #if defined(__APPLE__)
             record_unsupported_syscall(task, syscall, _ENOSYS);
