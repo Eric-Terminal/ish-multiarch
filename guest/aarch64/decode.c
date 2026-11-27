@@ -848,16 +848,22 @@ bool aarch64_decode(dword_t word, struct aarch64_decoded *decoded) {
         return true;
     }
 
-    if ((word & UINT32_C(0x9f3ffc00)) == UINT32_C(0x0e208800)) {
+    dword_t compare_zero = word & UINT32_C(0xbf3ffc00);
+    if (compare_zero == UINT32_C(0x0e208800) ||
+            compare_zero == UINT32_C(0x2e208800) ||
+            compare_zero == UINT32_C(0x0e209800)) {
         bool q = ((word >> 30) & 1) != 0;
         byte_t size = (word >> 22) & 3;
-        // CMGT/CMGE #0 均不定义单个 64 位 lane 的向量形式。
+        // 整数向量与零比较不定义 1D 形式。
         if (!q && size == 3)
             return false;
+        enum aarch64_opcode opcode = AARCH64_OP_ADVSIMD_CMGT_ZERO_VECTOR;
+        if (compare_zero == UINT32_C(0x2e208800))
+            opcode = AARCH64_OP_ADVSIMD_CMGE_ZERO_VECTOR;
+        else if (compare_zero == UINT32_C(0x0e209800))
+            opcode = AARCH64_OP_ADVSIMD_CMEQ_ZERO_VECTOR;
         *decoded = (struct aarch64_decoded) {
-            .opcode = (word >> 29) & 1 ?
-                    AARCH64_OP_ADVSIMD_CMGE_ZERO_VECTOR :
-                    AARCH64_OP_ADVSIMD_CMGT_ZERO_VECTOR,
+            .opcode = opcode,
             .width = q ? 128 : 64,
             .operands.advsimd_unary = {
                 .rd = word & 0x1f,

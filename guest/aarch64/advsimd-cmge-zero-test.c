@@ -3,24 +3,23 @@
 
 #include "guest/aarch64/threaded.h"
 
-static dword_t encode(bool q, byte_t size, byte_t rn, byte_t rd) {
-    return UINT32_C(0x2e208800) | (dword_t) q << 30 |
+static dword_t encode(dword_t base, bool q, byte_t size, byte_t rn, byte_t rd) {
+    return base | (dword_t) q << 30 |
             (dword_t) size << 22 | (dword_t) rn << 5 | rd;
 }
 
-static void test_decode(void) {
+static void test_decode(dword_t base, enum aarch64_opcode opcode) {
     for (unsigned q = 0; q < 2; q++) {
         for (unsigned size = 0; size < 4; size++) {
             for (unsigned rn = 0; rn < 32; rn++) {
                 for (unsigned rd = 0; rd < 32; rd++) {
                     struct aarch64_decoded instruction;
-                    bool decoded = aarch64_decode(encode(q, size, rn, rd),
+                    bool decoded = aarch64_decode(encode(base, q, size, rn, rd),
                             &instruction);
                     assert(decoded == (q != 0 || size != 3));
                     if (!decoded)
                         continue;
-                    assert(instruction.opcode ==
-                            AARCH64_OP_ADVSIMD_CMGE_ZERO_VECTOR);
+                    assert(instruction.opcode == opcode);
                     assert(instruction.width == (q ? 128 : 64));
                     assert(instruction.operands.advsimd_unary.element_size ==
                             (1U << size));
@@ -31,21 +30,20 @@ static void test_decode(void) {
         }
     }
 
-    // 固定编码位翻转后不能误入本指令族，包括相邻的 CMGT 与标量 CMGE。
+    // 固定编码位翻转后不能误入同一条向量指令。
     for (unsigned bit = 0; bit < 32; bit++) {
         if ((UINT32_C(0xbf3ffc00) & (UINT32_C(1) << bit)) == 0)
             continue;
         struct aarch64_decoded instruction;
         bool decoded = aarch64_decode(
-                UINT32_C(0x6ee08820) ^ (UINT32_C(1) << bit), &instruction);
-        assert(!decoded || instruction.opcode !=
-                AARCH64_OP_ADVSIMD_CMGE_ZERO_VECTOR);
+                encode(base, true, 3, 1, 0) ^ (UINT32_C(1) << bit), &instruction);
+        assert(!decoded || instruction.opcode != opcode);
         use(decoded);
     }
 }
 
 static void check_execution(dword_t word, byte_t element_size,
-        byte_t width, byte_t rn, byte_t rd, unsigned phase) {
+        byte_t width, byte_t rn, byte_t rd, unsigned phase, bool equality) {
     struct cpu_state initial;
     memset(&initial, 0, sizeof(initial));
     initial.pc = UINT64_C(0x0000555500813d84);
@@ -69,7 +67,8 @@ static void check_execution(dword_t word, byte_t element_size,
         for (unsigned byte = 0; byte < element_size; byte++) {
             unsigned offset = lane * element_size + byte;
             initial.v[rn].b[offset] = (byte_t) (values[sample] >> (byte * 8));
-            expected_vector.b[offset] = nonnegative[sample] ? 0xff : 0;
+            bool matches = equality ? values[sample] == 0 : nonnegative[sample];
+            expected_vector.b[offset] = matches ? 0xff : 0;
         }
     }
     struct cpu_state expected = initial;
@@ -101,18 +100,25 @@ static void check_execution(dword_t word, byte_t element_size,
 }
 
 int main(void) {
-    test_decode();
+    const dword_t cmge = UINT32_C(0x2e208800);
+    const dword_t cmeq = UINT32_C(0x0e209800);
+    test_decode(cmge, AARCH64_OP_ADVSIMD_CMGE_ZERO_VECTOR);
+    test_decode(cmeq, AARCH64_OP_ADVSIMD_CMEQ_ZERO_VECTOR);
     for (unsigned phase = 0; phase < 6; phase++) {
         // #152/#153 原始 opcode；源目标同为 V0，Q=0 必须清除高 64 位。
-        check_execution(UINT32_C(0x2e208800), 1, 64, 0, 0, phase);
+        check_execution(UINT32_C(0x2e208800), 1, 64, 0, 0, phase, false);
+        // Python 在 #174、#176 和 #177 的原始指令使用 V30 原地比较 16 个字节。
+        check_execution(UINT32_C(0x4e209bde), 1, 128, 30, 30, phase, true);
         for (unsigned q = 0; q < 2; q++) {
             for (unsigned size = 0; size < 4; size++) {
                 if (!q && size == 3)
                     continue;
                 for (unsigned alias = 0; alias < 2; alias++) {
                     byte_t rn = alias ? 31 : 7;
-                    check_execution(encode(q, size, rn, 31),
-                            1U << size, q ? 128 : 64, rn, 31, phase);
+                    check_execution(encode(cmge, q, size, rn, 31),
+                            1U << size, q ? 128 : 64, rn, 31, phase, false);
+                    check_execution(encode(cmeq, q, size, rn, 31),
+                            1U << size, q ? 128 : 64, rn, 31, phase, true);
                 }
             }
         }
