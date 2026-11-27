@@ -269,6 +269,8 @@ static void test_ld4_decode(void) {
         byte_t rn;
     } cases[] = {
         {UINT32_C(0x4c400020), 128, 1, 0, 1},
+        {UINT32_C(0x4cdf0020), 128, 1, 0, 1},
+        {UINT32_C(0x4cc20020), 128, 1, 0, 1},
         {UINT32_C(0x4c4007e4), 128, 2, 4, 31},
         // SQLite WAL 实际执行的结构化读取。
         {UINT32_C(0x4c40081c), 128, 4, 28, 0},
@@ -292,8 +294,6 @@ static void test_ld4_decode(void) {
     assert(!aarch64_decode(encode_ld4(false, 3, 0, 1), &instruction));
     static const dword_t neighboring_forms[] = {
         UINT32_C(0x4c000020),
-        UINT32_C(0x4cdf0020),
-        UINT32_C(0x4cc20020),
         UINT32_C(0x4c404020),
         UINT32_C(0x4c408020),
         UINT32_C(0x4c407020),

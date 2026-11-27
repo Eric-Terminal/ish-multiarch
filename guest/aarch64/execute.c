@@ -766,7 +766,7 @@ static void execute_advsimd_uqsub_scalar(struct cpu_state *cpu,
     cpu->pc += 4;
 }
 
-static void execute_advsimd_addv(struct cpu_state *cpu,
+static void execute_advsimd_across_lanes(struct cpu_state *cpu,
         const struct aarch64_decoded *instruction) {
     byte_t rd = instruction->operands.advsimd_across_lanes.rd;
     byte_t rn = instruction->operands.advsimd_across_lanes.rn;
@@ -775,11 +775,15 @@ static void execute_advsimd_addv(struct cpu_state *cpu,
     byte_t lanes = (byte_t) (instruction->width / (element_size * 8));
     union aarch64_vector_reg source = cpu->v[rn];
     union aarch64_vector_reg result = {0};
-    qword_t sum = 0;
-
-    for (byte_t lane = 0; lane < lanes; lane++)
-        sum += read_vector_element(&source, element_size, lane);
-    write_vector_element(&result, element_size, 0, sum);
+    qword_t reduced = 0;
+    for (byte_t lane = 0; lane < lanes; lane++) {
+        qword_t value = read_vector_element(&source, element_size, lane);
+        if (instruction->opcode == AARCH64_OP_ADVSIMD_ADDV)
+            reduced += value;
+        else if (value > reduced)
+            reduced = value;
+    }
+    write_vector_element(&result, element_size, 0, reduced);
     // 延迟整体写回保护 Vd == Vn，并清零标量目标的其余位。
     cpu->v[rd] = result;
     cpu->pc += 4;
@@ -1824,12 +1828,11 @@ static bool execute_simd_load_store(struct cpu_state *cpu,
     return true;
 }
 
-static bool execute_simd_load_multiple(struct cpu_state *cpu,
+static bool execute_simd_multiple(struct cpu_state *cpu,
         struct guest_tlb *tlb, const struct aarch64_decoded *instruction,
         struct guest_memory_fault *fault) {
     assert(tlb != NULL);
-    byte_t structure_count =
-            instruction->opcode == AARCH64_OP_LOAD_SIMD_MULTIPLE_2 ? 2 : 4;
+    byte_t structure_count = instruction->operands.advsimd_multiple.structure_count;
     byte_t rt = instruction->operands.advsimd_multiple.rt;
     byte_t rn = instruction->operands.advsimd_multiple.rn;
     byte_t element_size =
@@ -1838,7 +1841,8 @@ static bool execute_simd_load_multiple(struct cpu_state *cpu,
     guest_addr_t address = rn == 31 ? cpu->sp : cpu->x[rn];
     byte_t bytes[4 * sizeof(union aarch64_vector_reg)];
     size_t access_size = (size_t) vector_size * structure_count;
-    for (size_t offset = 0; offset < access_size;
+    bool store = instruction->opcode == AARCH64_OP_STORE_SIMD_MULTIPLE_2;
+    for (size_t offset = 0; !store && offset < access_size;
             offset += GUEST_TLB_MAX_ACCESS_SIZE) {
         size_t remaining = access_size - offset;
         size_t chunk = remaining < GUEST_TLB_MAX_ACCESS_SIZE ?
@@ -1853,16 +1857,26 @@ static bool execute_simd_load_multiple(struct cpu_state *cpu,
             offset += element_size) {
         for (byte_t structure = 0;
                 structure < structure_count; structure++) {
-            memcpy(values[structure].b + offset,
-                    bytes + structure_count * offset +
-                            structure * element_size,
-                    element_size);
+            byte_t *field = bytes + structure_count * offset + structure * element_size;
+            if (store)
+                memcpy(field, cpu->v[(rt + structure) & 31].b + offset, element_size);
+            else
+                memcpy(values[structure].b + offset, field, element_size);
         }
     }
     // 全部访存成功后再提交寄存器，避免跨页故障留下部分结构。
-    for (byte_t structure = 0;
-            structure < structure_count; structure++)
-        cpu->v[(rt + structure) & 31] = values[structure];
+    if (store) {
+        if (!guest_tlb_write(tlb, address, bytes, access_size, fault))
+            return false;
+    } else {
+        for (byte_t structure = 0; structure < structure_count; structure++)
+            cpu->v[(rt + structure) & 31] = values[structure];
+    }
+    if (instruction->operands.advsimd_multiple.post_index) {
+        byte_t rm = instruction->operands.advsimd_multiple.rm;
+        qword_t offset = rm == 31 ? access_size : cpu->x[rm];
+        write_register(cpu, rn, 64, true, address + offset);
+    }
     cpu->pc += 4;
     return true;
 }
@@ -2405,7 +2419,8 @@ struct aarch64_execute_result aarch64_execute(struct cpu_state *cpu,
             execute_advsimd_uqsub_scalar(cpu, instruction);
             break;
         case AARCH64_OP_ADVSIMD_ADDV:
-            execute_advsimd_addv(cpu, instruction);
+        case AARCH64_OP_ADVSIMD_UMAXV:
+            execute_advsimd_across_lanes(cpu, instruction);
             break;
         case AARCH64_OP_ADVSIMD_NEG:
             execute_advsimd_neg(cpu, instruction);
@@ -2693,8 +2708,10 @@ struct aarch64_execute_result aarch64_execute(struct cpu_state *cpu,
                 result.stop = AARCH64_EXECUTE_DATA_FAULT;
             break;
         case AARCH64_OP_LOAD_SIMD_MULTIPLE_2:
+        case AARCH64_OP_LOAD_SIMD_MULTIPLE_3:
         case AARCH64_OP_LOAD_SIMD_MULTIPLE_4:
-            if (!execute_simd_load_multiple(
+        case AARCH64_OP_STORE_SIMD_MULTIPLE_2:
+            if (!execute_simd_multiple(
                     cpu, tlb, instruction, &result.fault))
                 result.stop = AARCH64_EXECUTE_DATA_FAULT;
             break;

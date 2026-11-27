@@ -62,7 +62,7 @@ static void execute_instruction(struct cpu_state *cpu, dword_t word) {
 }
 
 static enum aarch64_opcode reference_opcode(bool op, byte_t cmode) {
-    if (cmode == 14)
+    if (cmode >= 14)
         return AARCH64_OP_ADVSIMD_MOVI;
     if ((cmode & 1) == 0 || cmode == 13)
         return op ? AARCH64_OP_ADVSIMD_MVNI : AARCH64_OP_ADVSIMD_MOVI;
@@ -78,6 +78,18 @@ static qword_t bytes_to_qword(const byte_t bytes[8]) {
 }
 
 static qword_t reference_immediate(bool op, byte_t cmode, byte_t imm8) {
+    if (cmode == 15) {
+        // 按数值构造精确可表示的常量，独立核对解码器生成的 IEEE 位型。
+        double value = (16 + (imm8 & 15)) * (1U << (((imm8 >> 4) & 7) ^ 4)) / 128.0;
+        if (imm8 & 0x80)
+            value = -value;
+        union aarch64_vector_reg vector = {0};
+        if (op)
+            vector.f64[0] = value;
+        else
+            vector.f32[0] = vector.f32[1] = (float) value;
+        return vector.d[0];
+    }
     byte_t bytes[8] = {0};
     if (cmode < 8) {
         unsigned immediate_byte = cmode >> 1;
@@ -168,7 +180,7 @@ static void test_encoding_space(void) {
                             bool decoded = aarch64_decode(encode(q, op,
                                     encoded_cmode, o2, encoded_imm8, rd),
                                     &instruction);
-                            bool expected = o2 == 0 && cmode < 15;
+                            bool expected = o2 == 0 && (cmode < 15 || !op || q);
                             assert(decoded == expected);
                             if (!decoded)
                                 continue;
@@ -188,7 +200,7 @@ static void test_encoding_space(void) {
             }
         }
     }
-    assert(decoded_count == 30720);
+    assert(decoded_count == 32256);
 }
 
 static qword_t apply(enum aarch64_opcode opcode,
@@ -205,7 +217,9 @@ static qword_t apply(enum aarch64_opcode opcode,
 static void test_execution_space(void) {
     for (unsigned q = 0; q < 2; q++) {
         for (unsigned op = 0; op < 2; op++) {
-            for (unsigned cmode = 0; cmode < 15; cmode++) {
+            for (unsigned cmode = 0; cmode < 16; cmode++) {
+                if (cmode == 15 && op && !q)
+                    continue;
                 byte_t encoded_cmode = (byte_t) cmode;
                 enum aarch64_opcode opcode = reference_opcode(
                         op, encoded_cmode);

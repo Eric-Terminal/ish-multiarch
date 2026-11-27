@@ -67,7 +67,9 @@ enum aarch64_opcode {
     AARCH64_OP_LOAD_SIMD_REGISTER_OFFSET,
     AARCH64_OP_STORE_SIMD_REGISTER_OFFSET,
     AARCH64_OP_LOAD_SIMD_MULTIPLE_2,
+    AARCH64_OP_LOAD_SIMD_MULTIPLE_3,
     AARCH64_OP_LOAD_SIMD_MULTIPLE_4,
+    AARCH64_OP_STORE_SIMD_MULTIPLE_2,
     AARCH64_OP_LOAD_SIMD_REPLICATE_1,
     AARCH64_OP_LOAD_SIMD_SINGLE_LANE,
     AARCH64_OP_STORE_SIMD_SINGLE_LANE,
@@ -165,6 +167,7 @@ enum aarch64_opcode {
     AARCH64_OP_ADVSIMD_USUBW2,
     AARCH64_OP_ADVSIMD_UQSUB_SCALAR,
     AARCH64_OP_ADVSIMD_ADDV,
+    AARCH64_OP_ADVSIMD_UMAXV,
     AARCH64_OP_ADVSIMD_NEG,
     AARCH64_OP_ADVSIMD_ADDP_SCALAR,
     AARCH64_OP_ADVSIMD_SADDLP,
@@ -320,6 +323,9 @@ struct aarch64_decoded {
             byte_t rt;
             byte_t rn;
             byte_t element_size;
+            byte_t structure_count;
+            bool post_index;
+            byte_t rm;
         } advsimd_multiple;
         struct {
             byte_t rt;

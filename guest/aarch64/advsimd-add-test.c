@@ -939,7 +939,26 @@ static void test_neg_execution(void) {
     }
 }
 
+static void test_umaxv(void) {
+    struct cpu_state cpu = {0};
+    cpu.v[31].b[8] = 0xfe;
+    cpu.v[31].b[15] = 0x7f;
+    execute_instruction(&cpu, UINT32_C(0x6e30abff));
+    assert(cpu.v[31].q == 0xfe);
+    cpu.v[31].s[2] = UINT32_C(0x80000000);
+    execute_instruction(&cpu, UINT32_C(0x6eb0abff));
+    assert(cpu.v[31].q == UINT32_C(0x80000000));
+    cpu.v[31].h[5] = 0xffff;
+    cpu.v[31].h[2] = 0x8001;
+    execute_instruction(&cpu, UINT32_C(0x2e70abff));
+    assert(cpu.v[31].q == 0x8001);
+    struct aarch64_decoded instruction;
+    assert(!aarch64_decode(UINT32_C(0x2eb0abff), &instruction));
+    assert(!aarch64_decode(UINT32_C(0x6ef0abff), &instruction));
+}
+
 int main(void) {
+    test_umaxv();
     test_llvm_vectors();
     test_encoding_space();
     test_fixed_bits();

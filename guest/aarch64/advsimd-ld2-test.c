@@ -113,7 +113,7 @@ static void test_decode(void) {
     }
     assert(legal == 7168 && reserved == 1024);
 
-    const dword_t fixed_mask = UINT32_C(0xbffff000);
+    const dword_t fixed_mask = UINT32_C(0xbf7ff000);
     for (byte_t bit = 0; bit < 32; bit++) {
         if ((fixed_mask & (UINT32_C(1) << bit)) != 0)
             assert(!decode_is_ld2(
@@ -122,7 +122,6 @@ static void test_decode(void) {
     static const dword_t neighbors[] = {
         UINT32_C(0x4c00883e), UINT32_C(0x4c40a83e),
         UINT32_C(0x4c40483e), UINT32_C(0x4c40083e),
-        UINT32_C(0x4cdf883e), UINT32_C(0x4cc2883e),
         UINT32_C(0x4d60c83e), UINT32_C(0x4d60803e),
         UINT32_C(0x4c40783e), UINT32_C(0x4c40683e),
         UINT32_C(0x4c40283e), UINT32_C(0x3dc0003e),
@@ -253,11 +252,58 @@ static void test_cross_page_transaction(struct test_memory *memory) {
     assert(memcmp(&cpu, &before, sizeof(cpu)) == 0);
 }
 
+static void test_structure_post_index(struct test_memory *memory) {
+    init_test_memory(memory);
+    // Node 的快照初始化按三个交错的 32 位字段读取，并将基址推进 48 字节。
+    dword_t words[12];
+    for (unsigned i = 0; i < array_size(words); i++)
+        words[i] = 10 + i;
+    memcpy(memory->first, words, sizeof(words));
+    struct cpu_state cpu = {.x[0] = DATA_PAGE};
+    assert(execute_word(memory, &cpu, UINT32_C(0x4cdf481d)).stop == AARCH64_EXECUTE_RETIRED);
+    assert(cpu.x[0] == DATA_PAGE + sizeof(words));
+    for (unsigned reg = 0; reg < 3; reg++)
+        for (unsigned lane = 0; lane < 4; lane++)
+            assert(cpu.v[29 + reg].s[lane] == words[lane * 3 + reg]);
+
+    cpu.x[1] = DATA_PAGE;
+    cpu.x[2] = 128;
+    assert(execute_word(memory, &cpu, UINT32_C(0x4cc2883e)).stop == AARCH64_EXECUTE_RETIRED);
+    assert(cpu.x[1] == DATA_PAGE + 128);
+    assert(execute_word(memory, &cpu, UINT32_C(0x4cdf883e)).stop == AARCH64_EXECUTE_RETIRED);
+    assert(cpu.x[1] == DATA_PAGE + 160);
+    cpu.x[7] = DATA_PAGE;
+    for (unsigned lane = 0; lane < 4; lane++) {
+        cpu.v[30].s[lane] = lane * 2;
+        cpu.v[31].s[lane] = lane * 2 + 1;
+    }
+    assert(execute_word(memory, &cpu, UINT32_C(0x4c9f88fe)).stop == AARCH64_EXECUTE_RETIRED);
+    assert(cpu.x[7] == DATA_PAGE + 32);
+    memcpy(words, memory->first, 32);
+    for (unsigned lane = 0; lane < 8; lane++)
+        assert(words[lane] == lane);
+    cpu.x[7] = DATA_NEXT - 16;
+    byte_t tail[16];
+    memcpy(tail, memory->first + GUEST_MEMORY_PAGE_SIZE - 16, sizeof(tail));
+    memory->pages[1].permissions = GUEST_MEMORY_READ;
+    guest_address_space_changed(&memory->space);
+    assert(execute_word(memory, &cpu, UINT32_C(0x4c9f88fe)).stop == AARCH64_EXECUTE_DATA_FAULT);
+    assert(cpu.x[7] == DATA_NEXT - 16);
+    assert(memcmp(tail, memory->first + GUEST_MEMORY_PAGE_SIZE - 16, sizeof(tail)) == 0);
+    memory->pages[1].permissions = GUEST_MEMORY_WRITE;
+    guest_address_space_changed(&memory->space);
+    cpu.x[0] = DATA_NEXT - 16;
+    struct cpu_state before = cpu;
+    assert(execute_word(memory, &cpu, UINT32_C(0x4cdf481d)).stop == AARCH64_EXECUTE_DATA_FAULT);
+    assert(memcmp(&cpu, &before, sizeof(cpu)) == 0);
+}
+
 int main(void) {
     test_decode();
     struct test_memory memory;
     init_test_memory(&memory);
     test_all_registers_and_arrangements(&memory);
     test_cross_page_transaction(&memory);
+    test_structure_post_index(&memory);
     return 0;
 }

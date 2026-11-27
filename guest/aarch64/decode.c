@@ -796,14 +796,17 @@ bool aarch64_decode(dword_t word, struct aarch64_decoded *decoded) {
         return true;
     }
 
-    if ((word & UINT32_C(0xbf3ffc00)) == UINT32_C(0x0e31b800)) {
+    dword_t across_lanes = word & UINT32_C(0xbf3ffc00);
+    if (across_lanes == UINT32_C(0x0e31b800) ||
+            across_lanes == UINT32_C(0x2e30a800)) {
         bool q = ((word >> 30) & 1) != 0;
         byte_t size = (word >> 22) & 3;
-        // ADDV 不提供 2S、1D 或 2D arrangement。
+        // 这两种跨 lane 归约都不提供 2S、1D 或 2D 形式。
         if (size == 3 || (!q && size == 2))
             return false;
         *decoded = (struct aarch64_decoded) {
-            .opcode = AARCH64_OP_ADVSIMD_ADDV,
+            .opcode = across_lanes == UINT32_C(0x2e30a800) ?
+                    AARCH64_OP_ADVSIMD_UMAXV : AARCH64_OP_ADVSIMD_ADDV,
             .width = q ? 128 : 64,
             .operands.advsimd_across_lanes = {
                 .rd = word & 0x1f,
@@ -1318,7 +1321,7 @@ bool aarch64_decode(dword_t word, struct aarch64_decoded *decoded) {
     if ((word & UINT32_C(0x9ff80c00)) == UINT32_C(0x0f000400)) {
         bool op = (word >> 29) & 1;
         byte_t cmode = (word >> 12) & UINT32_C(0xf);
-        if (cmode == 15)
+        if (cmode == 15 && op && (word & (UINT32_C(1) << 30)) == 0)
             return false;
         byte_t imm8 = (byte_t) ((((word >> 16) & 7) << 5) |
                 ((word >> 5) & UINT32_C(0x1f)));
@@ -1337,6 +1340,9 @@ bool aarch64_decode(dword_t word, struct aarch64_decoded *decoded) {
         } else if (cmode == 13) {
             dword_t element = ((dword_t) imm8 << 16) | UINT32_C(0xffff);
             immediate = replicate_element(element, 32, 64);
+        } else if (cmode == 15) {
+            byte_t width = op ? 64 : 32;
+            immediate = replicate_element(expand_fp_immediate(imm8, width), width, 64);
         } else if (!op) {
             immediate = replicate_element(imm8, 8, 64);
         } else {
@@ -1349,7 +1355,7 @@ bool aarch64_decode(dword_t word, struct aarch64_decoded *decoded) {
 
         enum aarch64_opcode opcode;
         // 1110/op=1 是字节掩码 MOVI，1101 则仍属于 MSL MOVI/MVNI。
-        if (cmode == 14) {
+        if (cmode >= 14) {
             opcode = AARCH64_OP_ADVSIMD_MOVI;
         } else if ((cmode & 1) == 0 || cmode == 13) {
             opcode = op ? AARCH64_OP_ADVSIMD_MVNI :
@@ -1993,22 +1999,34 @@ bool aarch64_decode(dword_t word, struct aarch64_decoded *decoded) {
         return true;
     }
 
-    dword_t multiple_load = word & UINT32_C(0xbffff000);
-    if (multiple_load == UINT32_C(0x0c408000) ||
-            multiple_load == UINT32_C(0x0c400000)) {
+    dword_t structure_form = word & UINT32_C(0xbf60f000);
+    enum aarch64_opcode structure_op;
+    switch (structure_form) {
+        case UINT32_C(0x0c008000): structure_op = AARCH64_OP_STORE_SIMD_MULTIPLE_2; break;
+        case UINT32_C(0x0c408000): structure_op = AARCH64_OP_LOAD_SIMD_MULTIPLE_2; break;
+        case UINT32_C(0x0c404000): structure_op = AARCH64_OP_LOAD_SIMD_MULTIPLE_3; break;
+        case UINT32_C(0x0c400000): structure_op = AARCH64_OP_LOAD_SIMD_MULTIPLE_4; break;
+        default: structure_op = AARCH64_OP_COUNT; break;
+    }
+    if (structure_op != AARCH64_OP_COUNT) {
         bool quadword = ((word >> 30) & 1) != 0;
         byte_t size_shift = (word >> 10) & 3;
-        if (!quadword && size_shift == 3)
+        bool post_index = ((word >> 23) & 1) != 0;
+        byte_t rm = (word >> 16) & 31;
+        if ((!quadword && size_shift == 3) || (!post_index && rm != 0))
             return false;
+        // 结构数 4、3、2 分别编码为 opcode<3:2> 的 00、01、10。
+        byte_t structures = 4 - ((word >> 14) & 3);
         *decoded = (struct aarch64_decoded) {
-            .opcode = multiple_load == UINT32_C(0x0c408000) ?
-                    AARCH64_OP_LOAD_SIMD_MULTIPLE_2 :
-                    AARCH64_OP_LOAD_SIMD_MULTIPLE_4,
+            .opcode = structure_op,
             .width = quadword ? 128 : 64,
             .operands.advsimd_multiple = {
                 .rt = word & 0x1f,
                 .rn = (word >> 5) & 0x1f,
                 .element_size = (byte_t) (1U << size_shift),
+                .structure_count = structures,
+                .post_index = post_index,
+                .rm = rm,
             },
         };
         return true;
