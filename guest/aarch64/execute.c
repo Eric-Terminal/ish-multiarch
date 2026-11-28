@@ -2629,7 +2629,7 @@ struct aarch64_execute_result aarch64_execute(struct cpu_state *cpu,
             struct timespec now;
             int status = clock_gettime(CLOCK_MONOTONIC, &now);
             assert(status == 0);
-            qword_t ticks = (qword_t) now.tv_sec * AARCH64_CNTFRQ_EL0_VALUE + now.tv_nsec;
+            qword_t ticks = (qword_t) now.tv_sec * AARCH64_CNTFRQ_EL0_VALUE + (qword_t) now.tv_nsec;
             write_register(cpu, instruction->operands.system_register.rt, 64, false, ticks);
             cpu->pc += 4;
             break;

@@ -72,13 +72,13 @@ guest_addr_t guest_page_table_next_mapped(struct guest_page_table *table,
         struct guest_page_table_node *node = table->root;
         unsigned shift = 39;
         for (; shift > 21; shift -= GUEST_PAGE_TABLE_INDEX_BITS) {
-            node = node->entries[page_index(first, shift)];
+            node = node->entries[page_index(first, (byte_t) shift)];
             if (node == NULL)
                 break;
         }
         if (node != NULL) {
             struct guest_page_table_leaf *leaf =
-                    node->entries[page_index(first, shift)];
+                    node->entries[page_index(first, (byte_t) shift)];
             if (leaf != NULL) {
                 for (unsigned i = page_index(first, GUEST_MEMORY_PAGE_BITS);
                         i < GUEST_PAGE_TABLE_ENTRY_COUNT && first < end; i++) {
@@ -1129,7 +1129,7 @@ static enum guest_page_table_result remap_range(
             guest_page_backing_retain(source_mapping->backing);
             guest_file_source_retain(source_mapping->file_source);
         } else if (mode == REMAP_RANGE_MOVE_REPLACE_ZERO) {
-            size_t index = offset >> GUEST_MEMORY_PAGE_BITS;
+            size_t index = (size_t) (offset >> GUEST_MEMORY_PAGE_BITS);
             *source_mapping = (struct guest_page_mapping) {
                 .backing = zero_backings[index],
                 .permissions = zero_permissions,
